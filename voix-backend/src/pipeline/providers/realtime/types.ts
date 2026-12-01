@@ -41,9 +41,22 @@ export type RealtimeEvent =
   | { type: "user_transcript_delta"; text: string }
   /** Final user transcript for the turn. */
   | { type: "user_transcript_complete"; text: string }
+  /** The provider started generating a response turn. `responseId`
+   *  is the provider's id for it, when it has one. */
+  | { type: "response_started"; responseId?: string }
   /** A chunk of assistant audio — PCM16 LE mono at the provider's
-   *  output rate (24 kHz for OpenAI Realtime). */
-  | { type: "assistant_audio"; pcm: Buffer }
+   *  output rate (24 kHz for OpenAI Realtime). `itemId` +
+   *  `contentIndex` name the conversation item the audio belongs to
+   *  (needed to truncate it on interrupt); `responseId` names the
+   *  response that produced it (needed to drop the tail of a cancelled
+   *  response). All three are optional for providers without them. */
+  | {
+      type: "assistant_audio";
+      pcm: Buffer;
+      itemId?: string;
+      contentIndex?: number;
+      responseId?: string;
+    }
   /** Incremental assistant transcript text (the spoken response, as
    *  text). Concatenate in order. */
   | { type: "assistant_transcript_delta"; text: string }
@@ -111,6 +124,14 @@ export interface RealtimeSession {
   sendAssistantStart(): void;
   /** Reply to a `function_call` event with the tool's output. */
   sendFunctionResult(callId: string, output: string): void;
+  /** Stop the in-flight response (the user interrupted it). Best
+   *  effort: a race with the response finishing is not an error. */
+  cancelResponse(): void;
+  /** Tell the provider the user only heard the first `audioEndMs` of
+   *  an assistant audio item, so the conversation holds what was
+   *  actually heard rather than the whole generated reply. Best
+   *  effort, like `cancelResponse`. */
+  truncateAssistantAudio(itemId: string, contentIndex: number, audioEndMs: number): void;
   /** Tear down. Idempotent. */
   close(): Promise<void>;
 }

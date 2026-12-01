@@ -116,6 +116,15 @@ export interface Pipeline {
   readyForInput(): void;
   /** Endpoint signalled user wants to interrupt the model. */
   bargeIn(): void;
+  /**
+   * The endpoint's interrupt control was used (the Voice PE's button).
+   * Cut off whatever the assistant is saying or about to say. Returns
+   * true if there was something to cut off (a response in flight, or
+   * audio the endpoint is still playing); false if the assistant was
+   * idle, i.e. the user was the one with the floor. The connection
+   * ends the session on false.
+   */
+  interrupt(): boolean;
   /** Tear down upstream. Idempotent. */
   close(): void;
 }

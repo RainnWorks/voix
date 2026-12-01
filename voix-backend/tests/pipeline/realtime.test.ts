@@ -45,6 +45,8 @@ class StubRealtimeSession implements RealtimeSession {
   assistantStarts = 0;
   readonly functionResults: { callId: string; output: string }[] = [];
   readonly updates: { instructions?: string; tools?: unknown }[] = [];
+  cancels = 0;
+  readonly truncates: { itemId: string; contentIndex: number; audioEndMs: number }[] = [];
 
   subscribe(handler: RealtimeEventHandler): void {
     this.handlers.push(handler);
@@ -63,6 +65,12 @@ class StubRealtimeSession implements RealtimeSession {
   }
   sendFunctionResult(callId: string, output: string): void {
     this.functionResults.push({ callId, output });
+  }
+  cancelResponse(): void {
+    this.cancels++;
+  }
+  truncateAssistantAudio(itemId: string, contentIndex: number, audioEndMs: number): void {
+    this.truncates.push({ itemId, contentIndex, audioEndMs });
   }
   async close(): Promise<void> {
     this.closed = true;
@@ -331,6 +339,168 @@ describe("RealtimePipeline against StubRealtimeProvider", () => {
     expect(cb.events).toContainEqual({ type: "user_speech_start" });
     expect(cb.events).toContainEqual({ type: "user_speech_end" });
 
+    pipeline.close();
+  });
+});
+
+// ─── Interrupt (Voice PE button) ───────────────────────────────────────
+
+/** `ms` of 24 kHz PCM16 mono silence. */
+function pcm24k(ms: number): Buffer {
+  return Buffer.alloc(Math.round((24000 * ms) / 1000) * 2);
+}
+
+describe("RealtimePipeline.interrupt", () => {
+  test("idle assistant: nothing to cut off, nothing sent upstream", async () => {
+    const provider = new StubRealtimeProvider();
+    const pipeline = buildPipeline(provider, spyCallbacks());
+    await pipeline.start();
+
+    expect(pipeline.interrupt()).toBe(false);
+    expect(provider.session.cancels).toBe(0);
+    expect(provider.session.truncates).toEqual([]);
+    pipeline.close();
+  });
+
+  test("thinking (response started, no audio yet): cancels the response", async () => {
+    const provider = new StubRealtimeProvider();
+    const pipeline = buildPipeline(provider, spyCallbacks());
+    await pipeline.start();
+
+    provider.session.emit({ type: "response_started", responseId: "resp_1" });
+    expect(pipeline.interrupt()).toBe(true);
+    expect(provider.session.cancels).toBe(1);
+    expect(provider.session.truncates).toEqual([]);
+
+    // A second press with the response already cancelled: nothing left.
+    expect(pipeline.interrupt()).toBe(false);
+    expect(provider.session.cancels).toBe(1);
+    pipeline.close();
+  });
+
+  test("mid-reply: cancels, truncates to what was played, drops the late tail", async () => {
+    const provider = new StubRealtimeProvider();
+    const cb = spyCallbacks();
+    const pipeline = buildPipeline(provider, cb);
+    await pipeline.start();
+
+    provider.session.emit({ type: "response_started", responseId: "resp_1" });
+    // 2 s of reply arrives at once (the API streams faster than real time).
+    provider.session.emit({
+      type: "assistant_audio",
+      pcm: pcm24k(2000),
+      itemId: "item_1",
+      contentIndex: 0,
+      responseId: "resp_1",
+    });
+    expect(cb.speakers).toHaveLength(1);
+
+    expect(pipeline.interrupt()).toBe(true);
+    expect(provider.session.cancels).toBe(1);
+    expect(provider.session.truncates).toHaveLength(1);
+    const t = provider.session.truncates[0];
+    expect(t?.itemId).toBe("item_1");
+    expect(t?.contentIndex).toBe(0);
+    // Pressed straight away: almost none of the 2 s was heard.
+    expect(t?.audioEndMs).toBeGreaterThanOrEqual(0);
+    expect(t?.audioEndMs).toBeLessThan(500);
+
+    // Deltas of the cancelled response still in flight are dropped...
+    provider.session.emit({
+      type: "assistant_audio",
+      pcm: pcm24k(100),
+      itemId: "item_1",
+      contentIndex: 0,
+      responseId: "resp_1",
+    });
+    expect(cb.speakers).toHaveLength(1);
+
+    // ...but the next response plays.
+    provider.session.emit({ type: "assistant_done" });
+    provider.session.emit({ type: "response_started", responseId: "resp_2" });
+    provider.session.emit({
+      type: "assistant_audio",
+      pcm: pcm24k(100),
+      itemId: "item_2",
+      contentIndex: 0,
+      responseId: "resp_2",
+    });
+    expect(cb.speakers).toHaveLength(2);
+    pipeline.close();
+  });
+
+  test("response finished generating but still playing: truncates without cancelling", async () => {
+    const provider = new StubRealtimeProvider();
+    const pipeline = buildPipeline(provider, spyCallbacks());
+    await pipeline.start();
+
+    provider.session.emit({ type: "response_started", responseId: "resp_1" });
+    provider.session.emit({
+      type: "assistant_audio",
+      pcm: pcm24k(3000),
+      itemId: "item_1",
+      contentIndex: 0,
+      responseId: "resp_1",
+    });
+    provider.session.emit({ type: "assistant_done" });
+
+    expect(pipeline.interrupt()).toBe(true);
+    expect(provider.session.cancels).toBe(0);
+    expect(provider.session.truncates.map((t) => t.itemId)).toEqual(["item_1"]);
+    pipeline.close();
+  });
+
+  test("reply already played out (puck sent ready_for_input): nothing to cut", async () => {
+    const provider = new StubRealtimeProvider();
+    const pipeline = buildPipeline(provider, spyCallbacks());
+    await pipeline.start();
+
+    provider.session.emit({ type: "response_started", responseId: "resp_1" });
+    provider.session.emit({
+      type: "assistant_audio",
+      pcm: pcm24k(3000),
+      itemId: "item_1",
+      contentIndex: 0,
+      responseId: "resp_1",
+    });
+    provider.session.emit({ type: "assistant_done" });
+    pipeline.readyForInput();
+
+    expect(pipeline.interrupt()).toBe(false);
+    expect(provider.session.cancels).toBe(0);
+    expect(provider.session.truncates).toEqual([]);
+    pipeline.close();
+  });
+
+  test("audio without a response id: dropped until the next response starts", async () => {
+    const provider = new StubRealtimeProvider();
+    const cb = spyCallbacks();
+    const pipeline = buildPipeline(provider, cb);
+    await pipeline.start();
+
+    provider.session.emit({ type: "response_started" });
+    provider.session.emit({ type: "assistant_audio", pcm: pcm24k(500) });
+    expect(pipeline.interrupt()).toBe(true);
+    // No item id → can't truncate, but still counts as cut off.
+    expect(provider.session.truncates).toEqual([]);
+    provider.session.emit({ type: "assistant_audio", pcm: pcm24k(100) });
+    expect(cb.speakers).toHaveLength(1);
+    provider.session.emit({ type: "response_started" });
+    provider.session.emit({ type: "assistant_audio", pcm: pcm24k(100) });
+    expect(cb.speakers).toHaveLength(2);
+    pipeline.close();
+  });
+
+  test("dictate intent never claims an interrupt (the session just ends)", async () => {
+    const provider = new StubRealtimeProvider();
+    const pipeline = buildPipeline(provider, spyCallbacks(), {
+      intent: "dictate",
+      voice: fakeVoice({ type: "dictation" }),
+    });
+    await pipeline.start();
+    provider.session.emit({ type: "response_started", responseId: "resp_1" });
+    expect(pipeline.interrupt()).toBe(false);
+    expect(provider.session.cancels).toBe(0);
     pipeline.close();
   });
 });

@@ -296,6 +296,11 @@ class OrchestratedPipeline implements Pipeline {
     this.inner?.bargeIn();
   }
 
+  interrupt(): boolean {
+    if (this.closed) return false;
+    return this.inner?.interrupt() ?? false;
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;

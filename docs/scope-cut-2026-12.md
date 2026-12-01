@@ -102,6 +102,31 @@ becomes a tool.
 | Wake word starts a session | Works: `micro_wake_word` compares against `voix_wake_word` (pushed from `select.voix_wake_word_<slug>`, kept in NVS), then calls `voix_realtime_client.start` | Intent follows `voix_mode_type`; a device left on a dictation voice starts dictation. Pin the intent to `discuss` |
 | Session ends | Model calls `voix__end_session`; idle watchdog | None blocking |
 
+### Closed by `Inlustra/voix-button-interrupt`
+
+- **Button.** Idle: starts a session (same script as the wake word).
+  Connecting: cancels. Mid-session: the puck stops its speaker and drops
+  queued audio at once, mutes the mic for the hangover, and sends
+  `{"type":"interrupt"}`. If a reply is in flight or still playing, the
+  daemon sends `response.cancel`, truncates each unplayed audio item to
+  what the puck played (`conversation.item.truncate`, estimated from a
+  real-time playback clock and confirmed by `ready_for_input`), drops the
+  cancelled response's late audio, and acks `{"type":"interrupted"}`;
+  the puck discards inbound audio until the ack. If the assistant was
+  only listening, the daemon ends the session: a press always means
+  "stop". The button no longer calls `voix.cycle_mode`, and the HA
+  integration no longer cycles modes on the upstream button event.
+- **Mic hangover.** `mic_hangover` (default 300 ms) on
+  `voix_realtime_client`: the mic stays muted that long after the
+  speaker stops.
+- **Intent.** The hello always says `intent: "discuss"` and sends no
+  `voice_id`, so the daemon uses `default-realtime`.
+- **LAN pages.** Only `/ws` and `/healthz` answer the LAN. Everything
+  else (`/recordings`, `/api/*`, the UI) answers only HA ingress
+  (172.30.32.2) and loopback, else 403.
+- LED: the ring now shows "replying" while the speaker plays and goes
+  back to "listening" after, driven by the speaker's own edges.
+
 ## 4. Plan
 
 1. **Rotate the OpenAI key (Tom, now).** At platform.openai.com, revoke
@@ -145,7 +170,7 @@ becomes a tool.
 
 ## Follow-ups noticed
 
-- The daemon's other HTTP routes (`/recordings`, `/api/history`,
+- (Done on `Inlustra/voix-button-interrupt`.) The daemon's other HTTP routes (`/recordings`, `/api/history`,
   `/api/voices`, …) are also open to anyone on the LAN on port 8765.
   They hold household audio and transcripts. Restrict everything except
   `/ws` and `/healthz` to ingress and loopback, or shelve those routes.

@@ -54,6 +54,11 @@ jobs:
       # Daemon unit tests (140+ tests across the pipeline providers).
       - name: Backend tests
         working-directory: voix-backend
+        # env.ts refuses to load without these. Placeholders only: the
+        # tests never call OpenAI or open a puck session.
+        env:
+          OPENAI_API_KEY: ci-placeholder-not-a-key
+          VOIX_WS_TOKEN: ci-placeholder-not-a-token
         run: bun test
 
       # Daemon typecheck — tsc --noEmit against voix-backend/tsconfig.json.

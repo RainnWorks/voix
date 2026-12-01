@@ -202,11 +202,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # ring shows the restored mode immediately on startup.
     _register_led_pusher(hass, entry)
 
-    # Listen for the Voice PE's center-button event entity. Upstream fires
-    # event.button_press_event with event_type=single_press on press; we
-    # intercept and cycle the voix mode instead of letting upstream's
-    # voice_assistant.start kick off a session.
-    _register_button_handler(hass, entry)
+    # The centre button no longer cycles voix modes: on voix firmware it
+    # starts / interrupts a realtime session on the puck itself, and
+    # modes are shelved (docs/scope-cut-2026-12.md).
+    # `_register_button_handler` is kept below, unregistered, with the
+    # rest of the shelved mode code.
 
     # Set up the auto-discovery callback that the WS view uses on first
     # hello from any device. Devices persist across HA restarts via
@@ -775,7 +775,7 @@ def _register_wake_word_pusher(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
 
 def _register_button_handler(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Cycle voix mode on each device's center-button single-press.
+    """Shelved (not registered): cycle voix mode on center-button single-press.
 
     Upstream exposes the button as a HA event entity per device. We subscribe
     one tracker per discovered device — re-subscribing whenever a new device

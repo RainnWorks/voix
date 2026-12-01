@@ -144,12 +144,19 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         new_data = dict(entry.data)
         new_data[_CONF_WS_TOKEN] = _secrets.token_urlsafe(24)
         hass.config_entries.async_update_entry(entry, data=new_data)
+        # Never log the token itself. The user sets the same value in the
+        # voix-backend add-on's `ws_token` option (or sets the add-on's
+        # value here via voix Options → Defaults).
         _LOGGER.warning(
-            "voix: generated a new WS token for this install — copy into "
-            "esphome/secrets.yaml as `voix_ws_token: \"%s\"` and rebuild the "
-            "device firmware to enable WS auth.",
-            new_data[_CONF_WS_TOKEN],
+            "voix: generated a new WS token for this install. Set the same "
+            "token in the voix-backend add-on (Configuration → ws_token) or "
+            "paste the add-on's token into voix Options → Defaults."
         )
+
+    # Keep secrets out of entity states / recorder / config entry. Runs
+    # before platforms so the legacy secret entities never get re-created.
+    from .secrets_hygiene import async_scrub_exposed_secrets
+    await async_scrub_exposed_secrets(hass, entry)
 
     # Migration: drop the legacy `default-assist` builtin if it's still in
     # the catalog. The split model uses "Okay Nabu" for stock HA Assist
@@ -936,12 +943,24 @@ def _register_voix_adoption(hass: HomeAssistant, entry: ConfigEntry) -> None:
                 device_id,
             )
             return
+        svc_name = _esphome_svc(device_id, "voix_set_server")
+        payload = {"url": ws_url, "token": token}
         try:
+            # Prefer the direct ESPHome client: a normal service call fires
+            # a `call_service` event carrying the token, which the recorder
+            # writes to the database.
+            from .esphome_push import async_execute_esphome_action
+            if await async_execute_esphome_action(hass, svc_name, payload):
+                _LOGGER.warning("voix adoption: pushed server config to %s", device_id)
+                return
+            _LOGGER.warning(
+                "voix adoption: direct ESPHome push unavailable for %s — falling "
+                "back to esphome.%s (the token will appear in the recorder's "
+                "call_service events)",
+                device_id, svc_name,
+            )
             await hass.services.async_call(
-                "esphome",
-                _esphome_svc(device_id, "voix_set_server"),
-                {"url": ws_url, "token": token},
-                blocking=False,
+                "esphome", svc_name, payload, blocking=False,
             )
             _LOGGER.warning("voix adoption: pushed server config to %s", device_id)
         except Exception as e:  # noqa: BLE001
@@ -1068,6 +1087,23 @@ def _register_voix_adoption(hass: HomeAssistant, entry: ConfigEntry) -> None:
     entry.async_on_unload(
         hass.bus.async_listen("service_registered", _on_service_registered)
     )
+
+    # Re-push to every known device when the WS token changes (set via
+    # voix Options → Defaults after rotating the add-on's ws_token).
+    pushed_token = {"value": entry.data.get(CONF_WS_TOKEN)}
+
+    async def _on_entry_update(_hass: HomeAssistant, updated: ConfigEntry) -> None:
+        if updated.entry_id != entry.entry_id:
+            return
+        token = updated.data.get(CONF_WS_TOKEN)
+        if token == pushed_token["value"]:
+            return
+        pushed_token["value"] = token
+        _LOGGER.warning("voix adoption: WS token changed — re-pushing to devices")
+        for device_id in (updated.options or {}).get(CONF_DISCOVERED_DEVICES, {}) or {}:
+            hass.async_create_task(_push_server(device_id))
+
+    entry.async_on_unload(entry.add_update_listener(_on_entry_update))
 
     # One-shot push at setup. Scans ALL currently-registered services
     # for ones that look like ESPHome voix actions

@@ -3,14 +3,9 @@
     "step": {
       "user": {
         "title": "Set up voix",
-        "description": "Adds two HA voice features: a dictation conversation agent (writes the transcript to a helper, no spoken reply) and an OpenAI Realtime bridge (STT + TTS engines that bridge any HA Assist pipeline to OpenAI Realtime, with multi-turn). Both are hardware-agnostic — point any HA Assist satellite at them.",
+        "description": "Connects Home Assistant to the voix-backend add-on, which runs the OpenAI Realtime conversation for your Voice PE. The OpenAI key goes in the add-on's Configuration tab, not here. Paste the add-on's ws_token below, or leave it blank to generate one and set it in the add-on afterwards.",
         "data": {
-          "dictation_helper": "Helper entity to write dictation transcripts to (input_text.*)",
-          "led_ring_entity": "Satellite LED ring entity to flash on dictation capture (light.*)",
-          "openai_api_key": "OpenAI API key (leave blank to disable Mode B / Realtime)",
-          "realtime_model": "OpenAI Realtime model",
-          "realtime_voice": "Realtime voice (e.g. alloy, verse, sage, marin)",
-          "realtime_instructions": "System instructions for the Realtime assistant"
+          "ws_token": "WS token (the add-on's ws_token; leave blank to generate)"
         }
       }
     },
@@ -24,15 +19,16 @@
         "title": "voix configuration",
         "description": "Edit defaults and modes. Per-device settings (which mode is currently active, wake words) live as entities on each Voice PE device.",
         "menu_options": {
-          "defaults": "Defaults (API keys, default mode, idle timeout)",
+          "defaults": "Defaults (daemon URL, WS token, default mode, idle timeout)",
           "modes": "Modes (each one has its own prompt, voice, STT provider, color, and context)"
         }
       },
       "defaults": {
         "title": "Defaults",
-        "description": "Settings that apply when a mode doesn't override them. OpenAI key is required for realtime conversations and for streaming dictation transcription.",
+        "description": "Settings that apply when a mode doesn't override them. The OpenAI key lives in the voix-backend add-on's Configuration tab, not here. The WS token is write-only: leave it blank to keep the current one.",
         "data": {
-          "openai_api_key": "OpenAI API key",
+          "daemon_url": "voix-backend URL (e.g. ws://homeassistant.local:8765/ws)",
+          "ws_token": "WS token (write-only; must match the add-on's ws_token)",
           "default_mode": "Default mode for new devices",
           "idle_timeout_s": "Idle timeout (seconds without activity → session closes)"
         }

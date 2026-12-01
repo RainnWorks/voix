@@ -80,9 +80,9 @@ api:
       then:
         - voix_realtime_client.interrupt:
             id: voix_rt
-    # Called by the HA-side button handler to immediately cancel the
-    # voice_assistant session that upstream's button binding kicks off.
-    # The button is for mode-cycling; we don't want the chime + listen.
+    # Stops upstream's voice_assistant + chime. The HA integration used
+    # to call this when the button cycled modes; kept for older HA
+    # integrations that still call it.
     - action: voix_va_stop
       then:
         - voice_assistant.stop:
@@ -183,16 +183,27 @@ binary_sensor:
       mode:
         input: true
         pullup: true
+    # Start / interrupt. (It used to call voix.cycle_mode in HA to cycle
+    # voices; modes are shelved, so the button no longer does that.)
+    #   • no session       → start one, same as the wake word
+    #   • connecting       → cancel
+    #   • replying         → cut the reply off now (speaker flushed on the
+    #                        puck, response cancelled + truncated upstream)
+    #   • listening        → end the session
+    # The daemon decides between the last two: it knows whether a reply
+    # is in flight, including the "thinking" gap before any audio.
     on_press:
       then:
-        - logger.log: "voix_button pressed → cycle mode"
-        # No local LED reset — the integration's `_on_mode_change`
-        # handler pushes the new mode's colour AND calls voix_refresh
-        # so control_leds re-renders with the now-correct state.
-        # Resetting locally would render the PREVIOUS mode's colour
-        # for a beat (the cached state) before the push lands.
-        - homeassistant.service:
-            service: voix.cycle_mode
+        - if:
+            condition:
+              lambda: 'return id(voix_rt).is_idle();'
+            then:
+              - logger.log: "voix_button pressed → start session"
+              - script.execute: voix_start_session
+            else:
+              - logger.log: "voix_button pressed → interrupt"
+              - voix_realtime_client.interrupt:
+                  id: voix_rt
 
 # ─── voix custom firmware component ──────────────────────────────────────────
 # Pure transport: opens a WS to the HA integration. The integration owns
@@ -205,6 +216,10 @@ voix_realtime_client:
   # component, so reboots don't need HA to re-push.
   microphone: i2s_mics
   speaker: announcement_resampling_speaker
+  # Half-duplex tail: the mic is muted while the speaker plays and for
+  # this long after it stops, so the puck doesn't hear its own last
+  # syllable. Raise it if a reply's echo still triggers a turn.
+  mic_hangover: 300ms
 
   # Inner-ring animations re-use upstream's voice_assistant_phase /
   # control_leds script. Outer-ring colour is driven by the HA
@@ -254,28 +269,28 @@ micro_wake_word:
             return wake_word == id(voix_wake_word);
         then:
           - logger.log:
-              format: "voix: %s wake word (mode=%s) → handing off to voix bridge"
-              args: ['wake_word.c_str()', 'id(voix_mode_type).c_str()']
-          - voice_assistant.stop:
-          # Kill the wake-word ack chime BEFORE we start. Upstream's mWW
-          # handler kicks off `play_chime` ~immediately on detection —
-          # the chime plays through the same `announcement_resampling_speaker`
-          # chain we need for OpenAI audio. If we don't stop it, the
-          # chime reconfigures the resampler to 48 kHz ~20 ms after we
-          # set ours to 24 kHz, and our first ~2 s of model audio plays
-          # at 2× speed.
-          - speaker.stop:
-              id: announcement_resampling_speaker
-          # M08: stamp the current voice + mode-type into the realtime
-          # client right before start, so the hello it sends carries
-          # the user's selection. Globals are restored from NVS on
-          # boot so this works even before HA's first state push of
-          # the session.
-          - lambda: |-
-              id(voix_rt).set_mode_type(id(voix_mode_type));
-              id(voix_rt).set_voice_id(id(voix_mode_id));
-          - voix_realtime_client.start:
-              id: voix_rt
+              format: "voix: %s wake word → handing off to voix bridge"
+              args: ['wake_word.c_str()']
+          - script.execute: voix_start_session
+
+# ─── Session start (wake word and button) ────────────────────────────────────
+# Always the realtime "discuss" conversation with the daemon's default
+# voice: the client pins the hello's intent, whatever mode HA pushed.
+script:
+  - id: voix_start_session
+    mode: single
+    then:
+      - voice_assistant.stop:
+      # Kill the wake-word ack chime BEFORE we start. Upstream's mWW
+      # handler kicks off `play_chime` ~immediately on detection — the
+      # chime plays through the same `announcement_resampling_speaker`
+      # chain we need for OpenAI audio. If we don't stop it, the chime
+      # reconfigures the resampler to 48 kHz ~20 ms after we set ours to
+      # 24 kHz, and our first ~2 s of model audio plays at 2× speed.
+      - speaker.stop:
+          id: announcement_resampling_speaker
+      - voix_realtime_client.start:
+          id: voix_rt
 
 # ─── Globals ─────────────────────────────────────────────────────────────────
 # Fed by the `voix_set_state` API action. The integration pushes both on

@@ -52,6 +52,7 @@ CONF_ON_USER_SPEECH_END = "on_user_speech_end"
 CONF_ON_AUDIO_OUT_START = "on_audio_out_start"
 CONF_ON_AUDIO_OUT_END = "on_audio_out_end"
 CONF_ON_ERROR = "on_error"
+CONF_MIC_HANGOVER = "mic_hangover"
 
 CONFIG_SCHEMA = cv.Schema(
     {
@@ -65,6 +66,11 @@ CONFIG_SCHEMA = cv.Schema(
         cv.Optional(CONF_WS_TOKEN, default=""): cv.string,
         cv.Required(CONF_MICROPHONE): cv.use_id(microphone.Microphone),
         cv.Required(CONF_SPEAKER): cv.use_id(speaker.Speaker),
+        # Half-duplex tail: keep the mic muted this long after the
+        # speaker stops, so the puck doesn't hear its own last syllable.
+        cv.Optional(
+            CONF_MIC_HANGOVER, default="300ms"
+        ): cv.positive_time_period_milliseconds,
         cv.Optional(CONF_ON_CONNECTED): automation.validate_automation(
             cv.Schema({})
         ),
@@ -98,6 +104,7 @@ async def to_code(config):
     cg.add(var.set_microphone(mic))
     spk = await cg.get_variable(config[CONF_SPEAKER])
     cg.add(var.set_speaker(spk))
+    cg.add(var.set_mic_hangover_ms(int(config[CONF_MIC_HANGOVER].total_milliseconds)))
 
     for trigger_key, trigger_class in (
         (CONF_ON_CONNECTED, "get_connected_trigger"),

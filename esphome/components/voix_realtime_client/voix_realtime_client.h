@@ -126,24 +126,32 @@ class VoixRealtimeClient : public Component {
   void set_server_url(const std::string &url);
   void set_ws_token(const std::string &tok);
   void set_microphone(microphone::Microphone *mic) { this->microphone_ = mic; }
+  // How long the mic stays muted after the speaker stops (half-duplex
+  // tail), so the puck doesn't hear its own last syllable or the room's
+  // echo of it. YAML: `mic_hangover`, default 300 ms.
+  void set_mic_hangover_ms(uint32_t ms) { this->mic_hangover_ms_ = ms; }
   void set_speaker(speaker::Speaker *spk) { this->speaker_ = spk; }
 
-  // M08: capability handshake state. HA pushes the user's active voice
-  // + mode-type via voix_set_state; we stamp them here so the next
-  // session's hello carries them. Both can be empty until HA pushes,
-  // in which case the daemon falls back to the default voice +
-  // discuss intent. We don't persist these to NVS — HA re-pushes
-  // on every adoption, so a reboot picking up "" is fine and avoids
-  // the flash-write cost on every mode cycle.
+  // M08: HA pushes the active voice + mode-type via voix_set_state.
+  // Scope cut (Dec 2026): the puck is pinned to the realtime "discuss"
+  // conversation with the daemon's default voice, so the hello no
+  // longer carries either. The setters stay so existing YAML and HA
+  // pushes keep compiling and working; the values are only logged.
   void set_voice_id(const std::string &id) { this->voice_id_ = id; }
   void set_mode_type(const std::string &t) { this->mode_type_ = t; }
 
   // Actions
   void start();
   void stop();
+  // The button, mid-session. CONNECTING: cancel. RUNNING: flush the
+  // speaker locally right away, mute the mic for the hangover, and send
+  // {"type":"interrupt"}; the daemon cancels the reply (acks with
+  // "interrupted") or, if the assistant was only listening, ends the
+  // session.
   void interrupt();
 
   // Conditions
+  bool is_idle() const { return this->state_ == State::IDLE; }
   bool is_running() const { return this->state_ == State::RUNNING; }
   bool is_speaking() const { return this->speaking_.load(); }
 
@@ -203,6 +211,22 @@ class VoixRealtimeClient : public Component {
   std::atomic<bool> pending_audio_end_{false};
   std::atomic<bool> pending_user_speech_start_{false};
   std::atomic<bool> pending_user_speech_end_{false};
+  std::atomic<bool> pending_interrupted_ack_{false};
+
+  // Interrupt: speaker audio still in flight from the daemon when the
+  // button was pressed is stale. Drop inbound binary frames from the
+  // press until the daemon's {"type":"interrupted"} ack (or a timeout,
+  // in case the daemon predates the ack).
+  std::atomic<bool> discard_inbound_{false};
+  uint32_t discard_inbound_since_ms_{0};
+  static constexpr uint32_t DISCARD_INBOUND_TIMEOUT_MS = 2000;
+
+  // Mic hangover. Touched only on the mic callback thread: it sees the
+  // speaker's falling edge itself, so no audio slips through between
+  // the speaker stopping and the main loop noticing.
+  uint32_t mic_hangover_ms_{300};
+  bool mic_saw_speaker_running_{false};
+  uint32_t mic_unmute_at_ms_{0};
   // Set when an allocation fails or the heap drops below the safety
   // margin. Main loop checks this and tears down the session gracefully
   // before the next allocation panics the device.
@@ -306,6 +330,10 @@ class VoixRealtimeClient : public Component {
   // the user can ACTUALLY speak, not from when the model stopped
   // emitting bytes a couple seconds earlier).
   bool was_speaker_running_{false};
+  // True while we've fired audio_out_start for the current playback
+  // (driven by the speaker's own running edges; the realtime daemon
+  // doesn't send audio_start/audio_end).
+  bool audio_out_active_{false};
 
   // Diagnostic counters; periodically logged so we can see if audio is
   // actually flowing without enabling VERY_VERBOSE on the device.

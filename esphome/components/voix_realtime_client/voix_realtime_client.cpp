@@ -324,13 +324,15 @@ void VoixRealtimeClient::loop() {
     //     software echo gate)
     //   • wake_words: ["voix"] — the slot we claim
     //
-    // intent + voice_id come from voix_set_state pushes (mode_type_,
-    // voice_id_). When mode_type_ is empty or "realtime", intent is
-    // "discuss"; when it's "dictation", intent is "dictate". voice_id
-    // is omitted from the JSON when empty — the daemon falls back to
-    // the household's default voice.
-    const char *intent =
-        (this->mode_type_ == "dictation") ? "dictate" : "discuss";
+    // Intent is pinned to "discuss" (the realtime conversation) and no
+    // voice_id is sent, so the daemon uses its default realtime voice.
+    // The wake word and the button always mean "talk to voix", whatever
+    // mode/voice HA last pushed (a puck left on a dictation voice used
+    // to start a dictation session).
+    if (!this->mode_type_.empty() || !this->voice_id_.empty()) {
+      ESP_LOGD(TAG, "hello: ignoring HA mode=%s voice=%s (pinned to discuss)",
+               this->mode_type_.c_str(), this->voice_id_.c_str());
+    }
 
     std::string hello;
     hello.reserve(512);
@@ -338,14 +340,7 @@ void VoixRealtimeClient::loop() {
     hello += this->ws_token_;
     hello += R"(","device_id":")";
     hello += App.get_name();
-    hello += R"(","intent":")";
-    hello += intent;
-    hello += R"(")";
-    if (!this->voice_id_.empty()) {
-      hello += R"(,"voice_id":")";
-      hello += this->voice_id_;
-      hello += R"(")";
-    }
+    hello += R"(","intent":"discuss")";
     hello += R"(,"capabilities":{)";
     hello += R"("mic":{"sample_rate_hz":16000,"channels":1},)";
     hello += R"("speaker":{"sample_rate_hz":24000},)";
@@ -379,6 +374,15 @@ void VoixRealtimeClient::loop() {
   }
   if (this->pending_user_speech_end_.exchange(false)) {
     this->user_speech_end_trigger_.trigger();
+  }
+  if (this->pending_interrupted_ack_.exchange(false)) {
+    ESP_LOGI(TAG, "interrupt acked by server");
+  }
+  if (this->discard_inbound_.load() &&
+      millis() - this->discard_inbound_since_ms_ > DISCARD_INBOUND_TIMEOUT_MS) {
+    ESP_LOGW(TAG, "interrupt: no ack from server after %u ms; accepting audio again",
+             static_cast<unsigned>(DISCARD_INBOUND_TIMEOUT_MS));
+    this->discard_inbound_.store(false);
   }
   // Disconnect fires LAST so its LED-to-idle transition always wins over
   // any in-flight speech/audio events that arrived in the same tick. Without
@@ -416,15 +420,29 @@ void VoixRealtimeClient::loop() {
   // daemon so its idle-timeout watchdog starts counting from THIS
   // moment — i.e. from when the user can actually speak — instead of
   // from when OpenAI stopped streaming bytes a couple of seconds ago.
+  //
+  // The same edges drive on_audio_out_start / on_audio_out_end (LED
+  // "replying" phase, then back to "listening"): the realtime daemon
+  // never sends audio_start / audio_end, so without this the ring sat
+  // on "thinking" through every reply.
   if (this->state_ == State::RUNNING) {
     bool now_speaker_running = this->speaker_ != nullptr && this->speaker_->is_running();
+    if (!this->was_speaker_running_ && now_speaker_running && !this->audio_out_active_) {
+      this->audio_out_active_ = true;
+      this->audio_out_start_trigger_.trigger();
+    }
     if (this->was_speaker_running_ && !now_speaker_running) {
       this->send_text_(R"({"type":"ready_for_input"})");
+      if (this->audio_out_active_) {
+        this->audio_out_active_ = false;
+        this->audio_out_end_trigger_.trigger();
+      }
     }
     this->was_speaker_running_ = now_speaker_running;
-  } else if (this->was_speaker_running_) {
+  } else if (this->was_speaker_running_ || this->audio_out_active_) {
     // Reset when leaving RUNNING so the next session starts clean.
     this->was_speaker_running_ = false;
+    this->audio_out_active_ = false;
   }
 
   // Audio pumps. Cheap when queues are empty.
@@ -465,6 +483,7 @@ void VoixRealtimeClient::dump_config() {
   ESP_LOGCONFIG(TAG, "  Server URL: %s", this->server_url_.c_str());
   ESP_LOGCONFIG(TAG, "  Microphone: %s", this->microphone_ != nullptr ? "configured" : "MISSING");
   ESP_LOGCONFIG(TAG, "  Speaker:    %s", this->speaker_ != nullptr ? "configured" : "MISSING");
+  ESP_LOGCONFIG(TAG, "  Mic hangover: %u ms", static_cast<unsigned>(this->mic_hangover_ms_));
 }
 
 // ─── Actions ─────────────────────────────────────────────────────────────────
@@ -584,11 +603,38 @@ void VoixRealtimeClient::stop() {
 }
 
 void VoixRealtimeClient::interrupt() {
-  if (this->ws_ == nullptr || !esp_websocket_client_is_connected(this->ws_)) {
+  if (this->state_ == State::CONNECTING) {
+    ESP_LOGI(TAG, "interrupt while connecting → cancelling session");
+    this->stop();
     return;
   }
-  ESP_LOGI(TAG, "interrupt: signalling server");
+  if (this->state_ != State::RUNNING) {
+    return;
+  }
+  ESP_LOGI(TAG, "interrupt: flushing speaker, signalling server");
+  // Server first: it cancels the response upstream and acks with
+  // {"type":"interrupted"}; if the assistant was only listening it ends
+  // the session instead.
   this->send_text_(R"({"type":"interrupt"})");
+  // Everything the server sent before the ack belongs to the cut-off
+  // reply. Drop what's queued and whatever is still on the wire.
+  this->discard_inbound_since_ms_ = millis();
+  this->discard_inbound_.store(true);
+  {
+    std::lock_guard<std::mutex> lk(this->inbound_mutex_);
+    this->inbound_.clear();
+    this->inbound_front_offset_ = 0;
+  }
+  // Cut the audio now, not when the ring buffer runs dry. The mic
+  // callback sees the speaker's falling edge and applies the hangover.
+  if (this->speaker_ != nullptr && this->speaker_->is_running()) {
+    this->speaker_->stop();
+  }
+  // The chain drops to its default rate once stopped; re-force 24 kHz
+  // before the next reply plays.
+  this->speaker_rate_pending_ = true;
+  this->logged_first_chunk_ = false;
+  this->speaking_.store(false);
 }
 
 // ─── Internals ───────────────────────────────────────────────────────────────
@@ -652,6 +698,7 @@ void VoixRealtimeClient::teardown_() {
   this->reasm_offset_ = 0;
   this->mic_batch_.clear();
   this->speaking_.store(false);
+  this->discard_inbound_.store(false);
   // Drop any queued audio so the next session starts clean.
   {
     std::lock_guard<std::mutex> lk(this->inbound_mutex_);
@@ -702,7 +749,13 @@ void VoixRealtimeClient::on_ws_text_from_isr(const char *data, size_t len) {
   if (len < 4) {
     return;
   }
-  if (memmem(data, len, "user_speech_start", 17) != nullptr) {
+  // Exact `"type":"interrupted"` match: inside a transcript string the
+  // quotes would be escaped, so a user saying "interrupted" can't fake
+  // the ack.
+  if (memmem(data, len, R"("type":"interrupted")", 20) != nullptr) {
+    this->discard_inbound_.store(false);
+    this->pending_interrupted_ack_.store(true);
+  } else if (memmem(data, len, "user_speech_start", 17) != nullptr) {
     this->pending_user_speech_start_.store(true);
   } else if (memmem(data, len, "user_speech_end", 15) != nullptr) {
     this->pending_user_speech_end_.store(true);
@@ -718,6 +771,9 @@ void VoixRealtimeClient::on_ws_binary_from_isr(const uint8_t *data, size_t len) 
     return;
   }
   this->ws_bytes_received_ += static_cast<uint32_t>(len);
+  if (this->discard_inbound_.load()) {
+    return;  // tail of an interrupted reply (see interrupt())
+  }
 
   // Allocate the chunk's buffer from PSRAM via PsramChunk. This is the
   // fix for the bad_alloc panics — internal SRAM was fragmenting under
@@ -758,10 +814,26 @@ void VoixRealtimeClient::on_mic_data_(const std::vector<uint8_t> &data) {
   // (rather than a daemon-sent flag) means the puck decides locally —
   // mic stays muted exactly as long as the speaker queue is draining,
   // no protocol round-trip required. Loses barge-in. Worth it.
+  //
+  // Plus a hangover: stay muted for mic_hangover_ms_ after the speaker
+  // stops, so the last syllable (still in the XMOS pipeline / ringing in
+  // the room) doesn't reach the model as a user turn. This callback
+  // tracks the speaker's falling edge itself; the main loop's edge
+  // detect can lag a tick and would let a few chunks through.
   if (this->state_ != State::RUNNING || data.empty()) {
     return;
   }
+  const uint32_t now = millis();
   if (this->speaker_ != nullptr && this->speaker_->is_running()) {
+    this->mic_saw_speaker_running_ = true;
+    return;
+  }
+  if (this->mic_saw_speaker_running_) {
+    this->mic_saw_speaker_running_ = false;
+    this->mic_unmute_at_ms_ = now + this->mic_hangover_ms_;
+    this->mic_batch_.clear();  // may hold audio from just before playback
+  }
+  if (static_cast<int32_t>(now - this->mic_unmute_at_ms_) < 0) {
     return;
   }
 

@@ -1106,16 +1106,17 @@ def _register_voix_adoption(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
     async def _initial_push():
         msg = await _diagnose()
-        await hass.services.async_call(
-            "persistent_notification",
-            "create",
-            {
-                "notification_id": "voix_adoption_debug",
-                "title": "voix adoption (initial)",
-                "message": msg,
-            },
-            blocking=False,
-        )
+        if hass.services.has_service("persistent_notification", "create"):
+            await hass.services.async_call(
+                "persistent_notification",
+                "create",
+                {
+                    "notification_id": "voix_adoption_debug",
+                    "title": "voix adoption (initial)",
+                    "message": msg,
+                },
+                blocking=False,
+            )
         _LOGGER.error("voix adoption diagnostic (initial):\n%s", msg)
 
         esphome_services = hass.services.async_services().get("esphome", {})
@@ -1161,19 +1162,24 @@ def _register_voix_adoption(hass: HomeAssistant, entry: ConfigEntry) -> None:
     async def _delayed_recheck():
         await asyncio.sleep(30)
         msg = await _diagnose()
-        await hass.services.async_call(
-            "persistent_notification",
-            "create",
-            {
-                "notification_id": "voix_adoption_debug_30s",
-                "title": "voix adoption (+30s)",
-                "message": msg,
-            },
-            blocking=False,
-        )
+        if hass.services.has_service("persistent_notification", "create"):
+            await hass.services.async_call(
+                "persistent_notification",
+                "create",
+                {
+                    "notification_id": "voix_adoption_debug_30s",
+                    "title": "voix adoption (+30s)",
+                    "message": msg,
+                },
+                blocking=False,
+            )
         _LOGGER.error("voix adoption diagnostic (+30s):\n%s", msg)
 
-    hass.async_create_task(_delayed_recheck())
+    # Background task: HA's async_block_till_done (startup, tests) must
+    # not wait out the 30 s sleep.
+    entry.async_create_background_task(
+        hass, _delayed_recheck(), "voix_adoption_delayed_recheck"
+    )
 
 
 def _current_mode_id(hass: HomeAssistant, device_id: str) -> str | None:

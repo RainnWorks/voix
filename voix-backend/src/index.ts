@@ -9,13 +9,7 @@
  *   • /              — React+RN-Web UI for mode editing / history / playback
  */
 
-import { Elysia } from "elysia";
-import { authRoute } from "./api/auth.ts";
-import { devicesRoute } from "./api/devices.ts";
-import { historyRoute } from "./api/history.ts";
-import { providersRoute } from "./api/providers.ts";
-import { voicesRoute } from "./api/voices.ts";
-import { audioIoRoute } from "./audio_io/route.ts";
+import { createApp } from "./app.ts";
 import { registerSource } from "./context/registry.ts";
 import { HAContextSource } from "./context/sources/ha.ts";
 import { voixSource } from "./context/sources/voix.ts";
@@ -23,8 +17,6 @@ import { loadDevices } from "./devices/store.ts";
 import { config } from "./env.ts";
 import { loadHistory } from "./history/store.ts";
 import { log } from "./log.ts";
-import { recordingsRoute } from "./recordings/route.ts";
-import { uiRoute } from "./ui/route.ts";
 import { loadVoices } from "./voices/store.ts";
 
 // Async boot: load disk state before the WS endpoint accepts pucks.
@@ -56,18 +48,7 @@ if (config.haUrl && config.haToken) {
   );
 }
 
-// Order matters — Elysia matches first, fall-through SPA route is last.
-const app = new Elysia()
-  .get("/healthz", () => ({ ok: true, version: "0.1.0" }))
-  .use(audioIoRoute())
-  .use(voicesRoute())
-  .use(devicesRoute())
-  .use(historyRoute())
-  .use(authRoute())
-  .use(providersRoute())
-  .use(recordingsRoute())
-  .use(uiRoute())
-  .listen(config.port);
+const app = createApp().listen(config.port);
 
 log.info(`listening on :${config.port} (log_level=${config.logLevel})`);
 

@@ -30,7 +30,7 @@ import logging
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, callback
 
 from .const import CONF_OPENAI_API_KEY, CONF_OPENROUTER_API_KEY
 
@@ -48,6 +48,12 @@ LEGACY_SECRET_ENTITIES: dict[str, str] = {
     "voix-openai-key": "text.voix_openai_api_key",
     "voix-ws-token": "sensor.voix_ws_token",
 }
+
+# unique_id suffixes (after "<entry_id>-") of the text entities voix still
+# creates. Every other voix `text` registry entry is an orphan left by an
+# older version (dictation text, prompt addendum, OpenAI key, ...): it
+# shows up as a permanently unavailable `text.voix_*` entity.
+LIVE_TEXT_UNIQUE_ID_SUFFIXES: frozenset[str] = frozenset({"voix-realtime-model"})
 
 # entry.data marker: set once the scrub (incl. recorder purge) has run.
 CONF_SECRETS_SCRUBBED = "secrets_scrubbed_v1"
@@ -115,3 +121,35 @@ async def async_scrub_exposed_secrets(hass: HomeAssistant, entry: ConfigEntry) -
     _LOGGER.warning(
         "voix: purged recorder history of %s", ", ".join(sorted(purge_ids))
     )
+
+
+@callback
+def async_remove_orphaned_entities(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Remove voix `text` registry entries that no current entity claims.
+
+    Runs on every setup, before the platforms. Covers entries attached to
+    this config entry and voix entries left without one (from a deleted
+    earlier install). Entries of other voix config entries are left alone.
+    """
+    from homeassistant.helpers import entity_registry as er
+
+    from .const import DOMAIN
+
+    registry = er.async_get(hass)
+    voix_entry_ids = {e.entry_id for e in hass.config_entries.async_entries(DOMAIN)}
+    removed: list[str] = []
+    for reg_entry in list(registry.entities.values()):
+        if reg_entry.platform != DOMAIN or reg_entry.domain != "text":
+            continue
+        owner = reg_entry.config_entry_id
+        if owner != entry.entry_id and owner in voix_entry_ids:
+            continue
+        suffix = (reg_entry.unique_id or "").removeprefix(f"{entry.entry_id}-")
+        if owner == entry.entry_id and suffix in LIVE_TEXT_UNIQUE_ID_SUFFIXES:
+            continue
+        registry.async_remove(reg_entry.entity_id)
+        removed.append(reg_entry.entity_id)
+    if removed:
+        _LOGGER.warning(
+            "voix: removed orphaned entities %s", ", ".join(sorted(removed))
+        )

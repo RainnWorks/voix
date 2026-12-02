@@ -26,7 +26,7 @@ pytestmark = pytest.mark.enable_custom_integrations
 
 DEVICE_ID = "home-assistant-voice-095e4e"
 EXPECTED_SLUG = "home_assistant_voice_095e4e"
-EXPECTED_ENTITY_ID = f"select.voix_mode_{EXPECTED_SLUG}"
+EXPECTED_ENTITY_ID = f"select.voix_voice_{EXPECTED_SLUG}"
 
 
 async def _setup_with_device(hass: Any, mock_config_entry) -> None:

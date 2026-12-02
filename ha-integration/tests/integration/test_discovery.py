@@ -27,8 +27,10 @@ from custom_components.voix.const import DOMAIN
 pytestmark = pytest.mark.enable_custom_integrations
 
 DEVICE_ID = "home-assistant-voice-095e4e"
-EXPECTED_SELECT = "select.voix_mode_home_assistant_voice_095e4e"
-EXPECTED_TEXT = "text.voix_dictation_home_assistant_voice_095e4e"
+EXPECTED_SELECT = "select.voix_voice_home_assistant_voice_095e4e"
+# The per-device dictation text entity is gone; the wake-word select is the
+# other per-device entity every discovered device gets.
+EXPECTED_WAKE_WORD = "select.voix_wake_word_home_assistant_voice_095e4e"
 
 
 async def test_register_device_persists_into_options(
@@ -76,23 +78,23 @@ async def test_register_device_dispatches_signal(
     assert received == [(mock_config_entry.entry_id, DEVICE_ID, "Kitchen")]
 
 
-async def test_register_device_creates_select_and_text_entities(
+async def test_register_device_creates_per_device_selects(
     hass: Any, mock_config_entry
 ) -> None:
-    """Given a fresh entry, When a device registers, Then a select + text entity show up in states."""
+    """Given a fresh entry, When a device registers, Then its voice + wake-word selects show up in states."""
     mock_config_entry.add_to_hass(hass)
     assert await hass.config_entries.async_setup(mock_config_entry.entry_id)
     await hass.async_block_till_done()
 
     assert hass.states.get(EXPECTED_SELECT) is None
-    assert hass.states.get(EXPECTED_TEXT) is None
+    assert hass.states.get(EXPECTED_WAKE_WORD) is None
 
     register = hass.data[DOMAIN]["register_device"]
     register(DEVICE_ID, "Kitchen")
     await hass.async_block_till_done()
 
     assert hass.states.get(EXPECTED_SELECT) is not None
-    assert hass.states.get(EXPECTED_TEXT) is not None
+    assert hass.states.get(EXPECTED_WAKE_WORD) is not None
 
 
 async def test_register_device_is_idempotent(
@@ -155,4 +157,4 @@ async def test_devices_persisted_in_options_recreate_entities_on_setup(
     await hass.async_block_till_done()
 
     assert hass.states.get(EXPECTED_SELECT) is not None
-    assert hass.states.get(EXPECTED_TEXT) is not None
+    assert hass.states.get(EXPECTED_WAKE_WORD) is not None

@@ -65,6 +65,9 @@ from .modes import ensure_builtin_modes, get_mode
 # Signal dispatched when a new device is discovered via WS hello.
 # Per-device entity platforms subscribe and call async_add_entities.
 SIGNAL_DEVICE_DISCOVERED = f"{DOMAIN}_device_discovered"
+# Signal dispatched when a Voice PE that was offline during a push comes
+# back online. Args: (entry_id, device_id).
+SIGNAL_DEVICE_ONLINE = f"{DOMAIN}_device_online"
 CONF_DISCOVERED_DEVICES = "discovered_devices"
 
 _LOGGER = logging.getLogger(__name__)
@@ -191,6 +194,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     # entity_id from the registry. Idempotent — a second run is a
     # no-op once everything is renamed.
     _migrate_voice_entity_ids(hass, entry)
+
+    # 0.2.2: one record per device (fixes the unique_id collisions), and
+    # drop registry entries for entities voix no longer creates.
+    _dedupe_discovered_devices(hass, entry)
+    from .secrets_hygiene import async_remove_orphaned_entities
+    async_remove_orphaned_entities(hass, entry)
 
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
@@ -713,7 +722,13 @@ def _register_device_discovery(hass: HomeAssistant, entry: ConfigEntry) -> None:
             )
             return
         known: dict = dict(current.options.get(CONF_DISCOVERED_DEVICES, {}))
-        if device_id in known:
+        # One device, one record: the ESPHome name and its service-name
+        # slug (`home-assistant-voice-095e4e` vs `home_assistant_voice_095e4e`)
+        # are the same device. Two records made every slug-keyed entity
+        # collide on its unique_id.
+        if device_id in known or any(
+            device_slug(d) == device_slug(device_id) for d in known
+        ):
             return
         known[device_id] = {"friendly_name": friendly_name}
         hass.config_entries.async_update_entry(
@@ -744,7 +759,8 @@ def _register_wake_word_pusher(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
     async def _push_for(device_id: str) -> None:
         await _asyncio.sleep(3.0)
-        per_dev = (entry.options.get(CONF_DISCOVERED_DEVICES) or {}).get(device_id) or {}
+        current = hass.config_entries.async_get_entry(entry.entry_id) or entry
+        per_dev = (current.options.get(CONF_DISCOVERED_DEVICES) or {}).get(device_id) or {}
         voix_ww = per_dev.get("voix_wake_word") or DEFAULT_VOIX_WAKE_WORD
         assist_ww = per_dev.get("assist_wake_word") or DEFAULT_ASSIST_WAKE_WORD
         await _push_wake_word_to_device(hass, device_id, "wake_word", assist_ww)
@@ -760,13 +776,18 @@ def _register_wake_word_pusher(hass: HomeAssistant, entry: ConfigEntry) -> None:
         await _push_pipeline_to_device(hass, device_id, "assistant_2", "preferred")
 
     @callback
-    def _on_discovered(entry_id: str, device_id: str, friendly_name: str | None):
+    def _on_discovered(
+        entry_id: str, device_id: str, friendly_name: str | None = None
+    ):
         if entry_id != entry.entry_id:
             return
         hass.async_create_task(_push_for(device_id))
 
     entry.async_on_unload(
         async_dispatcher_connect(hass, SIGNAL_DEVICE_DISCOVERED, _on_discovered)
+    )
+    entry.async_on_unload(
+        async_dispatcher_connect(hass, SIGNAL_DEVICE_ONLINE, _on_discovered)
     )
 
     # Push to already-discovered devices on this setup pass too.
@@ -864,60 +885,80 @@ def _register_voix_adoption(hass: HomeAssistant, entry: ConfigEntry) -> None:
 
     HA's standard ESPHome adoption flow is the user-facing adoption
     (mDNS discovery → click "Adopt"). Once a device is adopted, the
-    ESPHome integration exposes its API actions as HA services named
-    `esphome.<device_name>_<action_name>`. We probe for
-    `esphome.<device>_voix_set_server` to detect voix-capable devices
-    and push the WS URL + shared token. We also push current mode +
-    wake-word state via `voix_set_state`.
+    ESPHome integration exposes its API actions (`voix_set_server`,
+    `voix_set_state`). We push the daemon WS URL + shared token with
+    `voix_set_server`, and the wake word with `voix_set_state`.
+
+    Both go through the device's ESPHome API client (`esphome_push`),
+    never through `hass.services.async_call`: a service call fires a
+    `call_service` event (stored by the recorder) and, when the device is
+    offline, an ERROR log line, and both would carry the token.
+
+    If the device is offline the push is parked and retried when it
+    comes back: when one of its ESPHome entities becomes available, or
+    when its ESPHome config entry (re)loads.
 
     Triggers:
-      1. On setup, push to every already-known voix-capable device
-         (in case HA restarts after devices were adopted).
-      2. On device discovery (SIGNAL_DEVICE_DISCOVERED — fired on
-         first ESPHome adoption via the upstream device hello).
-      3. On EVENT_MODE_CHANGED — push the new mode_type.
-      4. On wake-word change — push the new wake word.
+      1. On setup, push to every known voix-capable device.
+      2. On `service_registered` for `esphome.<dev>_voix_set_server`
+         (ESPHome set the device up after voix loaded).
+      3. On device discovery, mode change and wake-word change.
+      4. On WS token change (voix Options → Defaults).
+      5. On a parked device coming back online.
     """
-    from homeassistant.helpers.dispatcher import async_dispatcher_connect
+    from homeassistant.config_entries import (
+        SIGNAL_CONFIG_ENTRY_CHANGED,
+        ConfigEntryChange,
+        ConfigEntryState,
+    )
+    from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+    from homeassistant.helpers import entity_registry as er
+    from homeassistant.helpers.dispatcher import (
+        async_dispatcher_connect,
+        async_dispatcher_send,
+    )
+
+    from .esphome_push import PushResult, async_execute_esphome_action, find_esphome_action
+
+    # device_id → ESPHome config entry id (None if not resolvable yet).
+    pending: dict[str, str | None] = {}
 
     def _esphome_svc(device_id: str, action: str) -> str:
-        # HA's ESPHome integration registers actions as
-        # `esphome.<slug>_<action>` where slug is the device name with
-        # hyphens replaced by underscores (standard HA slugification).
+        # ESPHome registers actions as `esphome.<name>_<action>` with the
+        # device name's hyphens replaced by underscores.
         return f"{device_slug(device_id)}_{action}"
 
     def _voix_capable(device_id: str) -> bool:
-        return hass.services.has_service(
-            "esphome", _esphome_svc(device_id, "voix_set_server")
+        svc = _esphome_svc(device_id, "voix_set_server")
+        return hass.services.has_service("esphome", svc) or (
+            find_esphome_action(hass, svc) is not None
         )
 
-    async def _push_server(device_id: str) -> None:
-        if not _voix_capable(device_id):
-            _LOGGER.debug(
-                "voix adoption: %s lacks voix_set_server action — skipping",
-                device_id,
-            )
-            return
-
-        # Pucks talk directly to the voix-backend daemon (running as an
-        # HA Add-on or external service). The integration's only job in
-        # the audio path is telling the puck where to find the daemon —
-        # we do NOT host an in-HA bridge anymore.
-        from .const import CONF_DAEMON_URL
-        from urllib.parse import urlparse
-        daemon_url = (entry.options.get(CONF_DAEMON_URL)
-                      or entry.data.get(CONF_DAEMON_URL)
-                      or "").strip()
-        if not daemon_url:
+    def _park(device_id: str) -> None:
+        found = find_esphome_action(hass, _esphome_svc(device_id, "voix_set_server"))
+        if device_id not in pending:
             _LOGGER.warning(
-                "voix adoption: %s — no daemon URL configured. "
-                "Set it in voix Options → Defaults so the puck knows "
-                "where to connect.",
+                "voix adoption: %s is offline; will push its config when it "
+                "reconnects",
                 device_id,
             )
-            return
-        # Accept ws://, wss://, http://, https:// — normalise to ws/wss
-        # scheme. Append /ws if the user gave a bare host.
+        pending[device_id] = found.entry_id if found else None
+
+    def _ws_url() -> str | None:
+        from urllib.parse import urlparse
+
+        from .const import CONF_DAEMON_URL
+
+        current = hass.config_entries.async_get_entry(entry.entry_id) or entry
+        daemon_url = (
+            current.options.get(CONF_DAEMON_URL)
+            or current.data.get(CONF_DAEMON_URL)
+            or ""
+        ).strip()
+        if not daemon_url:
+            return None
+        # Accept ws://, wss://, http://, https://; normalise to ws/wss and
+        # append /ws to a bare host.
         parsed = urlparse(daemon_url)
         scheme = parsed.scheme.lower()
         if scheme in ("http", "ws"):
@@ -926,51 +967,66 @@ def _register_voix_adoption(hass: HomeAssistant, entry: ConfigEntry) -> None:
             scheme = "wss"
         else:
             _LOGGER.warning(
-                "voix adoption: %s unsupported daemon URL scheme %r — skipping push",
-                device_id, parsed.scheme,
+                "voix adoption: unsupported daemon URL scheme %r; not pushing",
+                parsed.scheme,
             )
-            return
+            return None
         netloc = parsed.netloc or parsed.path  # bare host falls through to path
         path = parsed.path if parsed.netloc else ""
         if not path or path == "/":
             path = "/ws"
-        ws_url = f"{scheme}://{netloc}{path}"
-        _LOGGER.info("voix adoption: %s → daemon at %s", device_id, ws_url)
-        token = entry.data.get(CONF_WS_TOKEN) or ""
-        if not token:
-            _LOGGER.warning(
-                "voix adoption: no WS token in entry — skipping push to %s",
+        return f"{scheme}://{netloc}{path}"
+
+    async def _push_server(device_id: str) -> None:
+        if not _voix_capable(device_id):
+            _LOGGER.debug(
+                "voix adoption: %s lacks the voix_set_server action; skipping",
                 device_id,
             )
             return
-        svc_name = _esphome_svc(device_id, "voix_set_server")
-        payload = {"url": ws_url, "token": token}
-        try:
-            # Prefer the direct ESPHome client: a normal service call fires
-            # a `call_service` event carrying the token, which the recorder
-            # writes to the database.
-            from .esphome_push import async_execute_esphome_action
-            if await async_execute_esphome_action(hass, svc_name, payload):
-                _LOGGER.warning("voix adoption: pushed server config to %s", device_id)
-                return
+        ws_url = _ws_url()
+        if ws_url is None:
             _LOGGER.warning(
-                "voix adoption: direct ESPHome push unavailable for %s — falling "
-                "back to esphome.%s (the token will appear in the recorder's "
-                "call_service events)",
-                device_id, svc_name,
+                "voix adoption: no daemon URL configured, so %s was not told "
+                "where to connect. Set it in voix Options → Defaults.",
+                device_id,
             )
-            await hass.services.async_call(
-                "esphome", svc_name, payload, blocking=False,
+            return
+        current = hass.config_entries.async_get_entry(entry.entry_id) or entry
+        token = current.data.get(CONF_WS_TOKEN) or ""
+        if not token:
+            _LOGGER.warning(
+                "voix adoption: no WS token in the voix entry; not pushing to %s",
+                device_id,
             )
+            return
+        result = await async_execute_esphome_action(
+            hass,
+            _esphome_svc(device_id, "voix_set_server"),
+            {"url": ws_url, "token": token},
+            secrets=(token,),
+        )
+        if result is PushResult.SENT:
+            pending.pop(device_id, None)
             _LOGGER.warning("voix adoption: pushed server config to %s", device_id)
-        except Exception as e:  # noqa: BLE001
+        elif result is PushResult.OFFLINE:
+            _park(device_id)
+        else:
+            # The HA service exists but the ESPHome API client can't be
+            # found: ESPHome internals changed. Do NOT fall back to the
+            # service call; it would put the token in the recorder.
             _LOGGER.warning(
-                "voix adoption: voix_set_server to %s failed: %s", device_id, e
+                "voix adoption: can't reach the ESPHome API client for %s, so "
+                "its server config was not pushed (voix never sends the token "
+                "through a service call). Check for a voix update.",
+                device_id,
             )
 
     async def _push_state(device_id: str) -> None:
-        if not hass.services.has_service(
-            "esphome", _esphome_svc(device_id, "voix_set_state")
+        svc = _esphome_svc(device_id, "voix_set_state")
+        if not (
+            hass.services.has_service("esphome", svc)
+            or find_esphome_action(hass, svc) is not None
         ):
             return
         mode_id = _current_mode_id(hass, device_id) or ""
@@ -978,40 +1034,85 @@ def _register_voix_adoption(hass: HomeAssistant, entry: ConfigEntry) -> None:
         if current is None:
             return
         mode_def = get_mode(current, mode_id) if mode_id else {}
-        mode_type = mode_def.get("type", "")
         # Resolve the device's voix wake word from the select entity.
-        wake_entity = f"select.voix_wake_word_{device_slug(device_id)}"
-        st = hass.states.get(wake_entity)
-        wake_word = (st.state if st else "") or ""
-        try:
-            await hass.services.async_call(
-                "esphome",
-                _esphome_svc(device_id, "voix_set_state"),
-                # M08: mode_id pushed alongside mode_type so the puck's
-                # next hello carries the canonical voice id. Empty
-                # string is a valid value (daemon falls back to default).
-                {
-                    "mode_type": mode_type,
-                    "wake_word": wake_word,
-                    "mode_id": mode_id,
-                },
-                blocking=False,
-            )
+        st = hass.states.get(f"select.voix_wake_word_{device_slug(device_id)}")
+        wake_word = st.state if st and st.state not in (STATE_UNAVAILABLE, STATE_UNKNOWN) else ""
+        payload = {
+            "mode_type": mode_def.get("type", ""),
+            "wake_word": wake_word,
+            "mode_id": mode_id,
+        }
+        # The state payload carries no secret, but scrub the token from any
+        # error text anyway.
+        result = await async_execute_esphome_action(
+            hass, svc, payload, secrets=(current.data.get(CONF_WS_TOKEN) or "",)
+        )
+        if result is PushResult.SENT:
+            _LOGGER.debug("voix adoption: pushed state to %s (%s)", device_id, payload)
+        elif result is PushResult.OFFLINE:
+            _park(device_id)
+        else:
             _LOGGER.debug(
-                "voix adoption: pushed state to %s (mode_type=%s, wake=%s, mode_id=%s)",
-                device_id, mode_type, wake_word, mode_id,
+                "voix adoption: no ESPHome API client for %s; state not pushed",
+                device_id,
             )
-        except Exception as e:  # noqa: BLE001
-            _LOGGER.debug(
-                "voix adoption: voix_set_state to %s failed: %s", device_id, e
-            )
+
+    async def _push_all(device_id: str) -> None:
+        await _push_server(device_id)
+        await _push_state(device_id)
+
+    @callback
+    def _schedule_push(device_id: str) -> None:
+        hass.async_create_task(_push_all(device_id))
+
+    @callback
+    def _retry_parked(esphome_entry_id: str | None) -> None:
+        """Retry every parked device that belongs to `esphome_entry_id`."""
+        for device_id, owner in list(pending.items()):
+            if owner is None:
+                found = find_esphome_action(
+                    hass, _esphome_svc(device_id, "voix_set_server")
+                )
+                owner = found.entry_id if found else None
+            if owner is None or owner != esphome_entry_id:
+                continue
+            pending.pop(device_id, None)
+            _LOGGER.warning("voix adoption: %s is back online; pushing config", device_id)
+            async_dispatcher_send(hass, SIGNAL_DEVICE_ONLINE, entry.entry_id, device_id)
+            _schedule_push(device_id)
+
+    @callback
+    def _on_state_changed(event) -> None:
+        data = event.data or {}
+        # 1. A parked device's ESPHome entity became available again.
+        if pending:
+            new_state = data.get("new_state")
+            if new_state is not None and new_state.state != STATE_UNAVAILABLE:
+                old_state = data.get("old_state")
+                if old_state is None or old_state.state == STATE_UNAVAILABLE:
+                    reg_entry = er.async_get(hass).async_get(data.get("entity_id") or "")
+                    if reg_entry is not None and reg_entry.platform == "esphome":
+                        _retry_parked(reg_entry.config_entry_id)
+        # 2. The voix wake-word select for a device changed: push the state.
+        eid = data.get("entity_id") or ""
+        prefix = "select.voix_wake_word_"
+        if eid.startswith(prefix):
+            device_id = _canonical_device_id(hass, entry, eid[len(prefix):])
+            hass.async_create_task(_push_state(device_id))
+
+    @callback
+    def _on_config_entry_changed(change: ConfigEntryChange, changed: ConfigEntry) -> None:
+        # The device's ESPHome entry (re)loaded, e.g. after a reflash.
+        if changed.domain != "esphome" or change is not ConfigEntryChange.UPDATED:
+            return
+        if pending and changed.state is ConfigEntryState.LOADED:
+            _retry_parked(changed.entry_id)
 
     @callback
     def _on_device_discovered(entry_id: str, device_id: str, friendly_name):
         if entry_id != entry.entry_id:
             return
-        hass.async_create_task(_push_server(device_id))
-        hass.async_create_task(_push_state(device_id))
+        _schedule_push(device_id)
 
     @callback
     def _on_mode_changed(event):
@@ -1020,70 +1121,32 @@ def _register_voix_adoption(hass: HomeAssistant, entry: ConfigEntry) -> None:
             return
         device_id = data.get("device_id")
         if device_id:
-            # Also push server on every mode change — idempotent on the
-            # device (early-return guard if value hasn't changed) but
-            # guarantees the URL/token get pushed at SOME point, since
-            # _initial_push runs before ESPHome services are registered
-            # and the service_registered listener can miss the early
-            # registrations.
-            hass.async_create_task(_push_server(device_id))
-            hass.async_create_task(_push_state(device_id))
+            _schedule_push(device_id)
 
-    @callback
-    def _on_wake_word_changed(event):
-        # state_changed for select.voix_wake_word_<slug> — extract device_id
-        # from the entity_id and re-push state to that device.
-        data = event.data or {}
-        eid = (data.get("entity_id") or "")
-        prefix = "select.voix_wake_word_"
-        if not eid.startswith(prefix):
-            return
-        slug = eid[len(prefix):]
-        # device_id (ESPHome name) is the slug with underscores → hyphens.
-        # HA slugifies hyphens to underscores in entity_ids; we reverse
-        # that here. Best-effort.
-        device_id = slug.replace("_", "-")
-        hass.async_create_task(_push_state(device_id))
-
-    entry.async_on_unload(
-        async_dispatcher_connect(
-            hass, SIGNAL_DEVICE_DISCOVERED, _on_device_discovered
-        )
-    )
-    entry.async_on_unload(
-        hass.bus.async_listen(EVENT_MODE_CHANGED, _on_mode_changed)
-    )
-    entry.async_on_unload(
-        hass.bus.async_listen("state_changed", _on_wake_word_changed)
-    )
-
-    # The ESPHome integration registers device actions as HA services
-    # AFTER it connects to the device's native API. That can happen
-    # before OR after the voix integration loads. We listen for
-    # service_registered events on the bus and push whenever the
-    # ESPHome integration newly exposes a voix_set_server for a device.
-    # This covers both "HA started and device was already up" and
-    # "device came online after HA was running" without us having to
-    # poll.
     @callback
     def _on_service_registered(event):
+        # ESPHome registers device actions as HA services when it sets the
+        # device up, which can happen before or after voix loads.
         data = event.data or {}
         if data.get("domain") != "esphome":
             return
         svc = data.get("service") or ""
         if not svc.endswith("_voix_set_server"):
             return
-        device_id = svc[: -len("_voix_set_server")]
-        # Discovery now happens here. The WS hello used to be the
-        # earliest signal a puck was up; with the audio path moved to
-        # the daemon, ESPHome registering voix_set_server is the new
-        # earliest signal.
+        device_id = _canonical_device_id(hass, entry, svc[: -len("_voix_set_server")])
         register_device = hass.data.get(DOMAIN, {}).get("register_device")
         if register_device:
             register_device(device_id, device_id)
-        hass.async_create_task(_push_server(device_id))
-        hass.async_create_task(_push_state(device_id))
+        _schedule_push(device_id)
 
+    entry.async_on_unload(
+        async_dispatcher_connect(hass, SIGNAL_DEVICE_DISCOVERED, _on_device_discovered)
+    )
+    entry.async_on_unload(
+        async_dispatcher_connect(hass, SIGNAL_CONFIG_ENTRY_CHANGED, _on_config_entry_changed)
+    )
+    entry.async_on_unload(hass.bus.async_listen(EVENT_MODE_CHANGED, _on_mode_changed))
+    entry.async_on_unload(hass.bus.async_listen("state_changed", _on_state_changed))
     entry.async_on_unload(
         hass.bus.async_listen("service_registered", _on_service_registered)
     )
@@ -1099,131 +1162,113 @@ def _register_voix_adoption(hass: HomeAssistant, entry: ConfigEntry) -> None:
         if token == pushed_token["value"]:
             return
         pushed_token["value"] = token
-        _LOGGER.warning("voix adoption: WS token changed — re-pushing to devices")
+        _LOGGER.warning("voix adoption: WS token changed; re-pushing to devices")
         for device_id in (updated.options or {}).get(CONF_DISCOVERED_DEVICES, {}) or {}:
             hass.async_create_task(_push_server(device_id))
 
     entry.async_on_unload(entry.add_update_listener(_on_entry_update))
 
-    # One-shot push at setup. Scans ALL currently-registered services
-    # for ones that look like ESPHome voix actions
-    # (`esphome.<device>_voix_set_server`), and pushes config to each.
-    # Catches the common case where the ESPHome integration loaded
-    # first and already registered services before our event listener
-    # subscribed (so the service_registered events are already gone).
-    async def _diagnose() -> str:
-        """One-shot diagnostic of what HA exposes for our device."""
-        all_services = hass.services.async_services()
-        esphome_services = list(all_services.get("esphome", {}).keys())
-        voix_named = [
-            f"{d}.{s}"
-            for d, svcs in all_services.items()
-            for s in svcs
-            if "voix" in s.lower()
-        ]
+    # One-shot push at setup: covers devices whose ESPHome entry loaded
+    # before voix subscribed to `service_registered`.
+    async def _initial_push() -> None:
         known = (entry.options or {}).get(CONF_DISCOVERED_DEVICES, {}) or {}
-        # ESPHome devices may expose API actions through a per-device
-        # entity instead of HA services in newer versions. Check the
-        # device registry too.
-        from homeassistant.helpers import device_registry as dr
-        dev_reg = dr.async_get(hass)
-        esphome_devices = [
-            d.name or d.id
-            for d in dev_reg.devices.values()
-            if any(i[0] == "esphome" for i in d.identifiers)
-        ]
-        return (
-            f"known={list(known.keys())}\n"
-            f"esphome_devices_in_registry={esphome_devices}\n"
-            f"esphome_services_total={len(esphome_services)}\n"
-            f"esphome_services_sample={esphome_services[:8]}\n"
-            f"voix_named_services={voix_named}"
-        )
-
-    async def _initial_push():
-        msg = await _diagnose()
-        if hass.services.has_service("persistent_notification", "create"):
-            await hass.services.async_call(
-                "persistent_notification",
-                "create",
-                {
-                    "notification_id": "voix_adoption_debug",
-                    "title": "voix adoption (initial)",
-                    "message": msg,
-                },
-                blocking=False,
-            )
-        _LOGGER.error("voix adoption diagnostic (initial):\n%s", msg)
-
-        esphome_services = hass.services.async_services().get("esphome", {})
-        known = (entry.options or {}).get(CONF_DISCOVERED_DEVICES, {}) or {}
-        # Two passes:
-        #  1. Push to discovered devices (matches the slugified service
-        #     name to the device_id we know).
-        for device_id in known:
-            if _voix_capable(device_id):
-                _LOGGER.warning(
-                    "voix adoption: pushing config to known device %s", device_id
-                )
-                await _push_server(device_id)
-                await _push_state(device_id)
-        #  2. Catch any voix-capable ESPHome devices we don't have a
-        #     device_id record for yet (e.g. they were adopted via the
-        #     ESPHome dashboard but haven't opened a voix WS yet). The
-        #     service name is `<slug>_voix_set_server`; we use the slug
-        #     directly as device_id since hyphen↔underscore conversion
-        #     isn't reversible (some user-named devices may genuinely
-        #     have underscores in their ESPHome name).
+        targets: list[str] = [d for d in known if _voix_capable(d)]
         register_device = hass.data.get(DOMAIN, {}).get("register_device")
-        known_slugs = {device_slug(d) for d in known}
-        for svc_name in list(esphome_services.keys()):
+        for svc_name in list(hass.services.async_services().get("esphome", {})):
             if not svc_name.endswith("_voix_set_server"):
                 continue
-            slug = svc_name[: -len("_voix_set_server")]
-            # Discover the device so per-device entities get created.
-            if register_device:
-                register_device(slug, slug)
-            if slug in known_slugs:
-                continue  # handled in pass 1
-            _LOGGER.info(
-                "voix adoption: orphan voix-capable service esphome.%s "
-                "(no matching known device — pushing with slug as device_id)",
-                svc_name,
+            device_id = _canonical_device_id(
+                hass, entry, svc_name[: -len("_voix_set_server")]
             )
-            await _push_server(slug)
-            await _push_state(slug)
+            if register_device:
+                register_device(device_id, device_id)
+            if device_id not in targets:
+                targets.append(device_id)
+        for device_id in targets:
+            await _push_all(device_id)
 
     hass.async_create_task(_initial_push())
 
-    async def _delayed_recheck():
-        await asyncio.sleep(30)
-        msg = await _diagnose()
-        if hass.services.has_service("persistent_notification", "create"):
-            await hass.services.async_call(
-                "persistent_notification",
-                "create",
-                {
-                    "notification_id": "voix_adoption_debug_30s",
-                    "title": "voix adoption (+30s)",
-                    "message": msg,
-                },
-                blocking=False,
-            )
-        _LOGGER.error("voix adoption diagnostic (+30s):\n%s", msg)
-
-    # Background task: HA's async_block_till_done (startup, tests) must
-    # not wait out the 30 s sleep.
-    entry.async_create_background_task(
-        hass, _delayed_recheck(), "voix_adoption_delayed_recheck"
-    )
-
 
 def _current_mode_id(hass: HomeAssistant, device_id: str) -> str | None:
-    """Read the per-device select.voix_mode_<slug> state, returning the mode_id."""
-    from .util import device_slug as _slug
-    entity_id = f"select.voix_mode_{_slug(device_id)}"
-    st = hass.states.get(entity_id)
-    return st.state if st else None
+    """Read the per-device select.voix_voice_<slug> state, returning the mode_id."""
+    from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
+
+    st = hass.states.get(f"select.voix_voice_{device_slug(device_id)}")
+    if st is None or st.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+        return None
+    return st.state
+
+
+def _canonical_device_id(hass: HomeAssistant, entry: ConfigEntry, name_or_slug: str) -> str:
+    """Map an ESPHome service-name slug to the device_id voix knows it by.
+
+    Service names only carry the slug (hyphens → underscores), which can't
+    be reversed. Prefer a device already in `discovered_devices`, then the
+    ESPHome device's real name, then the slug itself.
+    """
+    slug = device_slug(name_or_slug)
+    current = hass.config_entries.async_get_entry(entry.entry_id) or entry
+    for known in (current.options or {}).get(CONF_DISCOVERED_DEVICES, {}) or {}:
+        if device_slug(known) == slug:
+            return known
+    from .esphome_push import find_esphome_action
+
+    found = find_esphome_action(hass, f"{slug}_voix_set_server")
+    if found is not None:
+        return found.device_name
+    return name_or_slug
+
+
+@callback
+def _dedupe_discovered_devices(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Merge `discovered_devices` records that name the same device.
+
+    Before 0.2.2 a device could be recorded twice: under its ESPHome name
+    (`home-assistant-voice-095e4e`) and under its service-name slug
+    (`home_assistant_voice_095e4e`). Keep the ESPHome name, carry over any
+    per-device settings only the duplicate had, and drop the registry
+    entries that only the duplicate owned (the transcript sensors, the
+    only entities keyed by device_id rather than slug).
+    """
+    from homeassistant.helpers import entity_registry as er
+
+    known: dict = dict((entry.options or {}).get(CONF_DISCOVERED_DEVICES, {}) or {})
+    by_slug: dict[str, list[str]] = {}
+    for device_id in known:
+        by_slug.setdefault(device_slug(device_id), []).append(device_id)
+    dropped: list[str] = []
+    for ids in by_slug.values():
+        if len(ids) < 2:
+            continue
+        # The real ESPHome name has hyphens; its slug form doesn't.
+        keep = next((d for d in ids if d != device_slug(d)), ids[0])
+        merged = dict(known[keep] or {})
+        for other in ids:
+            if other == keep:
+                continue
+            for key, value in (known[other] or {}).items():
+                merged.setdefault(key, value)
+            del known[other]
+            dropped.append(other)
+        known[keep] = merged
+    if not dropped:
+        return
+    hass.config_entries.async_update_entry(
+        entry, options={**entry.options, CONF_DISCOVERED_DEVICES: known}
+    )
+    registry = er.async_get(hass)
+    for reg_entry in list(er.async_entries_for_config_entry(registry, entry.entry_id)):
+        uid = reg_entry.unique_id or ""
+        if any(
+            uid.startswith(f"{entry.entry_id}-{d}-") and uid.endswith("-transcript")
+            for d in dropped
+        ):
+            registry.async_remove(reg_entry.entity_id)
+    _LOGGER.warning(
+        "voix: merged duplicate device record(s) %s into their ESPHome names",
+        ", ".join(dropped),
+    )
 
 
 async def _push_led(hass: HomeAssistant, led_entity: str, params: dict) -> None:

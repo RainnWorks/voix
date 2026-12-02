@@ -21,11 +21,11 @@ from custom_components.voix.const import (
 # ─── Behavior types ──────────────────────────────────────────────────────────
 
 
-def test_mode_types_are_exactly_the_three_behaviors():
-    """Given MODE_TYPES, When inspected, Then it is exactly [assist, dictation, realtime]."""
-    assert MODE_TYPES == [MODE_TYPE_ASSIST, MODE_TYPE_DICTATION, MODE_TYPE_REALTIME]
-    assert len(MODE_TYPES) == 3
-    assert len(set(MODE_TYPES)) == 3
+def test_mode_types_are_dictation_and_realtime():
+    """MODE_TYPES is [dictation, realtime]. Assist is not a voix mode type:
+    "Okay Nabu" goes through stock HA Assist without touching voix."""
+    assert MODE_TYPES == [MODE_TYPE_DICTATION, MODE_TYPE_REALTIME]
+    assert MODE_TYPE_ASSIST not in MODE_TYPES
 
 
 def test_mode_type_strings_are_the_canonical_names():
@@ -38,18 +38,13 @@ def test_mode_type_strings_are_the_canonical_names():
 # ─── Builtin modes ───────────────────────────────────────────────────────────
 
 
-def test_builtin_modes_are_dictation_and_realtime():
-    """Given DEFAULT_MODES, When counted, Then exactly 2 builtins exist (split model).
-
-    Assist is intentionally absent: in the split model "Okay Nabu" is the
-    Assist wake-word and goes through stock HA without touching voix. The
-    voix wake-word cycles through dictation and realtime only.
-    """
-    assert len(DEFAULT_MODES) == 2
-    assert set(DEFAULT_MODES.keys()) == {
-        "default-dictation",
-        "default-realtime",
-    }
+def test_builtin_modes_have_one_realtime_and_no_assist():
+    """The builtin catalog has exactly one realtime mode (`default-realtime`,
+    the only one the scope-cut half-duplex path uses) and no assist mode."""
+    realtime = [m for m, d in DEFAULT_MODES.items() if d["type"] == MODE_TYPE_REALTIME]
+    assert realtime == ["default-realtime"]
+    assert "default-assist" not in DEFAULT_MODES
+    assert all(d["type"] != MODE_TYPE_ASSIST for d in DEFAULT_MODES.values())
 
 
 def test_default_mode_ids_matches_defaults_dict():
@@ -94,20 +89,9 @@ def test_each_builtin_brightness_in_range(mode_id):
 
 
 def test_builtin_colors_are_visually_distinct():
-    """Given the 2 builtins, When their colors compared, Then they differ."""
+    """Given the builtins, When their colors compared, Then they differ."""
     colors = [tuple(DEFAULT_MODES[m]["color"]) for m in DEFAULT_MODES]
     assert len(set(colors)) == len(DEFAULT_MODES)
-
-
-def test_builtin_type_to_id_mapping_is_one_to_one():
-    """Each builtin maps to a unique MODE_TYPE (no assist in catalog, split model)."""
-    by_type: dict[str, list[str]] = {}
-    for mid, mdef in DEFAULT_MODES.items():
-        by_type.setdefault(mdef["type"], []).append(mid)
-    # Assist is not in the catalog any more — it's owned by Okay Nabu.
-    assert set(by_type.keys()) == {"dictation", "realtime"}
-    for t, ids in by_type.items():
-        assert len(ids) == 1, f"type {t} maps to multiple builtin ids: {ids}"
 
 
 # ─── Events / services strings ───────────────────────────────────────────────

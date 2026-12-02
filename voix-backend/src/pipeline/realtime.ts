@@ -35,6 +35,7 @@ import {
   writeRawSidecar,
 } from "../transcripts/store.ts";
 import type { Voice } from "../voices/types.ts";
+import { PlaybackTracker } from "./playback.ts";
 import { type PostProcessKeys, postProcess } from "./providers/llm/index.ts";
 import type {
   RealtimeProvider,
@@ -127,6 +128,19 @@ export class RealtimePipeline implements Pipeline {
   /** Context snapshot used at session.update; reused for the post-
    *  process prompt so both phases see the same context. */
   private contextSnapshot: ContextEntry[] = [];
+
+  // ─── Interrupt state ──────────────────────────────────────────────
+  /** How much of each assistant audio item the endpoint has played. */
+  private readonly playback = new PlaybackTracker(OPENAI_RATE);
+  /** A response is being generated (between response_started and
+   *  assistant_done). Covers the "thinking" gap before any audio. */
+  private responseInFlight = false;
+  private currentResponseId: string | undefined;
+  /** Responses cancelled by an interrupt: their late audio is dropped. */
+  private readonly cancelledResponseIds = new Set<string>();
+  /** Same, for providers that don't label audio with a response id:
+   *  drop all audio until the next response starts. */
+  private dropAudioUntilNextResponse = false;
 
   constructor(
     s: PipelineStart,
@@ -253,6 +267,8 @@ export class RealtimePipeline implements Pipeline {
 
   readyForInput(): void {
     if (this.closed) return;
+    // Everything we sent has now played out of the endpoint's speaker.
+    this.playback.drained();
     // The endpoint's speaker just drained, so the mic is live again
     // on its side. Reset the idle counter from NOW — otherwise the
     // user gets a shortened thinking-then-speaking window if upstream
@@ -262,12 +278,62 @@ export class RealtimePipeline implements Pipeline {
   }
 
   bargeIn(): void {
-    if (this.closed || !this.session) return;
-    // Realtime API supports response cancellation; this is the hook
-    // for the upcoming barge-in event in the v1 audio-io spec.
-    // (No-op today — the OpenAI client doesn't expose cancel yet;
-    // wire it through here when it does.)
-    log.debug(`pipeline ${this.deviceId}: barge_in (no-op pending realtime cancel)`);
+    this.interrupt();
+  }
+
+  /**
+   * Cut the assistant off (the Voice PE's button, or a v1 barge_in).
+   *
+   *   1. Cancel the in-flight response, if any, and drop the audio
+   *      deltas it still sends (they are already on their way).
+   *   2. Truncate every assistant audio item the endpoint hasn't
+   *      finished playing to what it did play, so the model's
+   *      conversation holds what the user actually heard.
+   *
+   * The endpoint flushes its own speaker queue; the connection sends it
+   * an `interrupted` ack once this returns, so it knows any audio after
+   * the ack belongs to a new response. Returns false when there was
+   * nothing to cut off (the assistant was idle and listening).
+   */
+  interrupt(): boolean {
+    if (this.closed || !this.session || this.intent !== "discuss") return false;
+
+    let cancelled = false;
+    if (this.responseInFlight) {
+      this.session.cancelResponse();
+      if (this.currentResponseId) {
+        this.cancelledResponseIds.add(this.currentResponseId);
+      } else {
+        this.dropAudioUntilNextResponse = true;
+      }
+      this.responseInFlight = false;
+      this.currentResponseId = undefined;
+      cancelled = true;
+    }
+
+    const unplayed = this.playback.unplayed();
+    for (const u of unplayed) {
+      if (u.itemId) {
+        this.session.truncateAssistantAudio(u.itemId, u.contentIndex, u.playedMs);
+      }
+    }
+    this.playback.reset();
+
+    const cut = cancelled || unplayed.length > 0;
+    if (!cut) return false;
+
+    const heard = this.assistantPartial.trim();
+    this.assistantPartial = "";
+    if (heard) this.recorder.pushTranscript("assistant", `${heard} [interrupted]`);
+    this.watchdog.setAssistantSpeaking(false);
+    this.watchdog.bump();
+    log.info(
+      `pipeline ${this.deviceId}: interrupted (cancelled=${cancelled} ` +
+        `truncated=${unplayed
+          .map((u) => `${Math.round(u.playedMs)}/${Math.round(u.totalMs)}ms`)
+          .join(",")})`,
+    );
+    return true;
   }
 
   close(): void {
@@ -371,7 +437,23 @@ export class RealtimePipeline implements Pipeline {
           this.assistantPartial += event.text;
           break;
 
+        case "response_started":
+          this.responseInFlight = true;
+          this.currentResponseId = event.responseId;
+          this.dropAudioUntilNextResponse = false;
+          break;
+
         case "assistant_audio":
+          // Tail of a response the user interrupted: already cancelled
+          // upstream, and the endpoint has flushed its speaker.
+          if (
+            event.responseId
+              ? this.cancelledResponseIds.has(event.responseId)
+              : this.dropAudioUntilNextResponse
+          ) {
+            break;
+          }
+          this.playback.onAudio(event.itemId ?? "", event.contentIndex ?? 0, event.pcm.length);
           this.echoGate?.observeSpeaker(event.pcm);
           this.recorder.pushSpeaker(event.pcm);
           // 24 kHz PCM16 LE; the connection layer resamples to the
@@ -381,6 +463,8 @@ export class RealtimePipeline implements Pipeline {
           break;
 
         case "assistant_done": {
+          this.responseInFlight = false;
+          this.currentResponseId = undefined;
           this.watchdog.setAssistantSpeaking(false);
           const t = this.assistantPartial.trim();
           this.assistantPartial = "";

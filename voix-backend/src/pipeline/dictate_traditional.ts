@@ -182,6 +182,12 @@ export class TraditionalDictatePipeline implements Pipeline {
     void this.finalizeDictation();
   }
 
+  interrupt(): boolean {
+    // Nothing of the assistant's to cut off: let the connection end
+    // the session.
+    return false;
+  }
+
   close(): void {
     if (this.closed) return;
     this.closed = true;

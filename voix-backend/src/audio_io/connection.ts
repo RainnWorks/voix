@@ -118,7 +118,15 @@ export class AudioIoConnection {
         // ack the frame instead of warning.
         return true;
       case "barge_in":
-        this.pipeline?.bargeIn();
+        // v1: cut the reply off, never end the session.
+        if (this.pipeline?.interrupt()) this.sendInterrupted();
+        return true;
+      case "interrupt":
+        // Voice PE button pressed mid-session. If the assistant is
+        // talking (or about to), cut it off and ack so the puck knows
+        // which audio is stale. If it's idle, the user has the floor
+        // and pressed anyway: they're done, so end the session.
+        this.handleInterrupt();
         return true;
       default:
         return false;
@@ -145,6 +153,26 @@ export class AudioIoConnection {
   }
 
   // ─── Internals ────────────────────────────────────────────────────
+
+  private handleInterrupt(): void {
+    if (this.pipeline?.interrupt()) {
+      this.sendInterrupted();
+      return;
+    }
+    log.warn(`audio_io ${this.deviceId}: interrupt while listening → ending session`);
+    this.close();
+  }
+
+  /** Ack an interrupt. Everything sent before this frame belongs to the
+   *  cut-off reply; the endpoint drops it until it sees the ack. */
+  private sendInterrupted(): void {
+    if (this.closed) return;
+    try {
+      this.ws.send(JSON.stringify({ type: "interrupted" }));
+    } catch (e) {
+      log.debug(`audio_io ${this.deviceId}: interrupted ack send failed`, e);
+    }
+  }
 
   private async handleHello(raw: unknown): Promise<void> {
     if (this.pipeline) {

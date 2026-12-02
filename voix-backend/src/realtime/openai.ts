@@ -30,6 +30,7 @@
  * is rejected with `beta_api_shape_disabled`.
  */
 
+import { randomBytes } from "node:crypto";
 import { OpenAI } from "openai";
 import { OpenAIRealtimeWS } from "openai/realtime/ws";
 import type {
@@ -62,6 +63,22 @@ export function toOpenAiTool(spec: ToolSpec): RealtimeFunctionTool {
 }
 
 /**
+ * True for errors that only mean an interrupt lost a race: cancelling
+ * a response that had already finished, or truncating an item that
+ * changed under us. Matched on the client event id we stamped on the
+ * cancel/truncate (exact), plus OpenAI's documented code for a cancel
+ * with nothing active (belt and braces for an error without event_id).
+ */
+export function isBenignInterruptRace(
+  error: { code?: string | null; event_id?: string | null } | undefined,
+  bestEffortEventIds: ReadonlySet<string>,
+): boolean {
+  if (!error) return false;
+  if (error.event_id && bestEffortEventIds.has(error.event_id)) return true;
+  return error.code === "response_cancel_not_active";
+}
+
+/**
  * OpenAI realtime provider. Stateless beyond the bound API key — each
  * `open()` dials a fresh connected session.
  */
@@ -91,6 +108,11 @@ class OpenAIRealtimeSession implements RealtimeSession {
   private rt: OpenAIRealtimeWS | null = null;
   private closed = false;
   private readonly handlers: RealtimeEventHandler[] = [];
+  /** Client event ids of best-effort sends (cancel, truncate). An
+   *  error naming one of these is a lost race, not a broken session,
+   *  so it is logged instead of surfaced (the pipeline treats every
+   *  surfaced error as fatal). */
+  private readonly bestEffortEventIds = new Set<string>();
 
   constructor(
     private readonly apiKey: string,
@@ -165,6 +187,10 @@ class OpenAIRealtimeSession implements RealtimeSession {
       this.emit({ type: "user_transcript_complete", text: event.transcript ?? "" });
     });
 
+    rt.on("response.created", (event) => {
+      this.emit({ type: "response_started", responseId: event.response?.id });
+    });
+
     rt.on("response.output_audio_transcript.delta", (event) => {
       const text = event.delta ?? "";
       if (!text) return;
@@ -174,7 +200,13 @@ class OpenAIRealtimeSession implements RealtimeSession {
     rt.on("response.output_audio.delta", (event) => {
       if (!event.delta) return;
       // OpenAI Realtime emits 24 kHz PCM16 LE base64.
-      this.emit({ type: "assistant_audio", pcm: Buffer.from(event.delta, "base64") });
+      this.emit({
+        type: "assistant_audio",
+        pcm: Buffer.from(event.delta, "base64"),
+        itemId: event.item_id,
+        contentIndex: event.content_index,
+        responseId: event.response_id,
+      });
     });
 
     rt.on("response.done", () => {
@@ -205,6 +237,10 @@ class OpenAIRealtimeSession implements RealtimeSession {
 
     rt.on("error", (err) => {
       const message = err.error?.message ?? err.message ?? String(err);
+      if (isBenignInterruptRace(err.error, this.bestEffortEventIds)) {
+        log.warn(`realtime(openai): ignoring interrupt race: ${message}`);
+        return;
+      }
       this.emit({ type: "error", message });
     });
 
@@ -314,6 +350,37 @@ class OpenAIRealtimeSession implements RealtimeSession {
         output,
       },
     });
+  }
+
+  /** Cancel the in-flight response. No `response_id`: OpenAI cancels
+   *  whichever response is active, and a "no active response" reply
+   *  is swallowed (see `isBenignInterruptRace`). */
+  cancelResponse(): void {
+    if (!this.rt || this.closed) return;
+    this.safeSend({ type: "response.cancel", event_id: this.bestEffortId() });
+  }
+
+  /** Trim an assistant audio item to what the user actually heard. */
+  truncateAssistantAudio(itemId: string, contentIndex: number, audioEndMs: number): void {
+    if (!this.rt || this.closed) return;
+    this.safeSend({
+      type: "conversation.item.truncate",
+      event_id: this.bestEffortId(),
+      item_id: itemId,
+      content_index: contentIndex,
+      audio_end_ms: Math.max(0, Math.floor(audioEndMs)),
+    });
+  }
+
+  private bestEffortId(): string {
+    const id = `voix_${randomBytes(8).toString("hex")}`;
+    this.bestEffortEventIds.add(id);
+    // Bounded: a session sees a handful of interrupts at most.
+    if (this.bestEffortEventIds.size > 64) {
+      const first = this.bestEffortEventIds.values().next().value;
+      if (first !== undefined) this.bestEffortEventIds.delete(first);
+    }
+    return id;
   }
 
   async close(): Promise<void> {

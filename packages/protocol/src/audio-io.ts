@@ -143,6 +143,12 @@ export type EndpointEvent =
    *  the in-flight response. Endpoints with no barge-in affordance
    *  never send this. */
   | { type: "barge_in" }
+  /** Discuss only: the endpoint's interrupt control (the Voice PE
+   *  button) was used. If the assistant is replying or about to,
+   *  daemon cancels the response, truncates what wasn't played, and
+   *  answers `interrupted`. If the assistant is idle (the user has the
+   *  floor), daemon ends the session. */
+  | { type: "interrupt" }
   /** Optional telemetry from the endpoint. Daemon stores some, logs
    *  the rest; never required. */
   | { type: "metrics"; data: Record<string, number | string> };
@@ -163,7 +169,11 @@ export type DaemonEvent =
   /** Final transcript line for one role. THIS is canonical. */
   | { type: "transcript"; role: "user" | "assistant"; text: string }
   | { type: "audio_start" }
-  | { type: "audio_end" };
+  | { type: "audio_end" }
+  /** Ack for `barge_in` / `interrupt`. Speaker audio received before
+   *  this frame belongs to the cut-off reply and should be dropped;
+   *  audio after it is a new response. */
+  | { type: "interrupted" };
 
 // ─── WebSocket close codes ──────────────────────────────────────────
 

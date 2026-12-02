@@ -267,6 +267,13 @@ export class TraditionalDiscussPipeline implements Pipeline {
     this.watchdog.setAssistantSpeaking(false);
   }
 
+  interrupt(): boolean {
+    if (this.closed || this.finalizing) return false;
+    const wasSpeaking = this.state === "assistant_speaking";
+    this.bargeIn();
+    return wasSpeaking;
+  }
+
   close(): void {
     if (this.closed) return;
     // If we're closing without a clean finalize, run it now so history

@@ -52,6 +52,9 @@ type Calls = {
   pushedFrames: number[]; // byte sizes
   readyCount: number;
   bargeCount: number;
+  interruptCount: number;
+  /** What the stub pipeline's interrupt() returns (was something cut?). */
+  interruptResult: boolean;
   closeCount: number;
   last?: PipelineStart;
 };
@@ -72,6 +75,10 @@ function stubPipelineFactory(calls: Calls) {
       bargeIn() {
         calls.bargeCount++;
       },
+      interrupt() {
+        calls.interruptCount++;
+        return calls.interruptResult;
+      },
       close() {
         calls.closeCount++;
       },
@@ -89,6 +96,8 @@ describe("AudioIoConnection", () => {
       pushedFrames: [],
       readyCount: 0,
       bargeCount: 0,
+      interruptCount: 0,
+      interruptResult: true,
       closeCount: 0,
     };
   });
@@ -219,9 +228,9 @@ describe("AudioIoConnection", () => {
     expect(calls.readyCount).toBe(1);
   });
 
-  test("routes barge_in to the pipeline", async () => {
-    const { ws } = stubWs();
-    const conn = new AudioIoConnection(ws, {
+  async function helloPuck() {
+    const stub = stubWs();
+    const conn = new AudioIoConnection(stub.ws, {
       wsToken: validToken,
       pipelineFactory: stubPipelineFactory(calls),
     });
@@ -231,8 +240,52 @@ describe("AudioIoConnection", () => {
       device_id: "puck-1",
       mode: "realtime",
     });
+    return { conn, ...stub };
+  }
+
+  test("barge_in interrupts the pipeline and acks, without ending the session", async () => {
+    const { conn, sent, getClose } = await helloPuck();
     await conn.handleText({ type: "barge_in" });
-    expect(calls.bargeCount).toBe(1);
+    expect(calls.interruptCount).toBe(1);
+    expect(sent.at(-1)).toBe('{"type":"interrupted"}');
+    // Nothing to cut off: no ack, and barge_in never ends the session.
+    calls.interruptResult = false;
+    await conn.handleText({ type: "barge_in" });
+    expect(sent.at(-1)).toBe('{"type":"interrupted"}');
+    expect(sent.filter((f) => f === '{"type":"interrupted"}')).toHaveLength(1);
+    expect(getClose()).toBeNull();
+    expect(calls.closeCount).toBe(0);
+  });
+
+  test("interrupt during a reply cuts it off and acks with `interrupted`", async () => {
+    const { conn, sent, getClose } = await helloPuck();
+    calls.interruptResult = true;
+    expect(await conn.handleText({ type: "interrupt" })).toBe(true);
+    expect(calls.interruptCount).toBe(1);
+    expect(sent.at(-1)).toBe('{"type":"interrupted"}');
+    expect(getClose()).toBeNull();
+    expect(calls.closeCount).toBe(0);
+  });
+
+  test("interrupt while listening ends the session", async () => {
+    const { conn, sent, getClose } = await helloPuck();
+    calls.interruptResult = false;
+    expect(await conn.handleText({ type: "interrupt" })).toBe(true);
+    expect(calls.interruptCount).toBe(1);
+    expect(sent).not.toContain('{"type":"interrupted"}');
+    expect(getClose()).toEqual({ code: 1000, reason: "session closed" });
+    expect(calls.closeCount).toBe(1);
+  });
+
+  test("interrupt before any hello closes instead of throwing", async () => {
+    const { ws, getClose } = stubWs();
+    const conn = new AudioIoConnection(ws, {
+      wsToken: validToken,
+      pipelineFactory: stubPipelineFactory(calls),
+    });
+    await conn.handleText({ type: "interrupt" });
+    expect(calls.interruptCount).toBe(0);
+    expect(getClose()).toEqual({ code: 1000, reason: "session closed" });
   });
 
   test("handleClose tears down the pipeline once", async () => {

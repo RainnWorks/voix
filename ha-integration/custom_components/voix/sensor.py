@@ -1,7 +1,8 @@
 """voix sensors.
 
-  - `sensor.voix_ws_token` — read-only diagnostic, gateway-level. The shared
-    secret the firmware must echo in its hello message.
+  (`sensor.voix_ws_token` used to live here and exposed the WS token as
+  its state. Removed: secrets never go in entity state — see
+  secrets_hygiene.py. The token lives in the config entry only.)
   - `sensor.voix_user_transcript_<slug>` and
     `sensor.voix_assistant_transcript_<slug>` — per-device transcript state.
     State holds the *filepath* of the on-disk transcript file (or "idle").
@@ -25,13 +26,11 @@ from typing import Any
 
 from homeassistant.components.sensor import SensorEntity
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import EntityCategory
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
-    CONF_WS_TOKEN,
     DOMAIN,
     SIGNAL_TRANSCRIPT_UPDATED,
 )
@@ -45,9 +44,6 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    # Gateway-level diagnostic sensor.
-    async_add_entities([VoixWSTokenSensor(entry)])
-
     # Per-device transcript sensors created on discovery (one user, one
     # assistant per device). Same pattern as text.py / select.py.
     from . import SIGNAL_DEVICE_DISCOVERED  # local import: avoids cycles
@@ -78,26 +74,6 @@ async def async_setup_entry(
     entry.async_on_unload(
         async_dispatcher_connect(hass, SIGNAL_DEVICE_DISCOVERED, _on_discovered)
     )
-
-
-class VoixWSTokenSensor(SensorEntity):
-    """Read-only WS token display for copy-paste into device secrets."""
-
-    _attr_has_entity_name = False
-    _attr_should_poll = False
-    _attr_entity_category = EntityCategory.DIAGNOSTIC
-    _attr_icon = "mdi:key-variant"
-
-    def __init__(self, entry: ConfigEntry) -> None:
-        self._entry = entry
-        self._attr_name = "voix WS token"
-        self.entity_id = "sensor.voix_ws_token"
-        self._attr_unique_id = f"{entry.entry_id}-voix-ws-token"
-        self._attr_device_info = gateway_device_info(DOMAIN)
-
-    @property
-    def native_value(self) -> str:
-        return self._entry.data.get(CONF_WS_TOKEN, "")
 
 
 # ─── Per-device transcript sensors ──────────────────────────────────────────

@@ -1,9 +1,9 @@
 """Config flow for voix.
 
-Initial setup captures the OpenAI key only — the rest is editable via the
-Options flow:
+Initial setup optionally takes the voix-backend add-on's WS token — the
+rest is editable via the Options flow:
 
-  - Defaults:        OpenAI key, dictation helper, default mode
+  - Defaults:        daemon URL, WS token (write-only), default mode
   - Modes:           CRUD on the global mode catalog (each mode = name +
                      behavior type + prompt + voice + model + LED color)
   - Prompt context:  always-included entities/people + freeform addendum
@@ -28,8 +28,6 @@ from .const import (
     CONF_IDLE_TIMEOUT_S,
     CONF_MODES,
     CONF_DAEMON_URL,
-    CONF_OPENAI_API_KEY,
-    CONF_OPENROUTER_API_KEY,
     CONF_WS_TOKEN,
     DEFAULT_IDLE_TIMEOUT_S,
     DEFAULT_REALTIME_INSTRUCTIONS,
@@ -47,6 +45,12 @@ from .modes import (
 
 
 # ─── Helpers ─────────────────────────────────────────────────────────────────
+
+# Secret fields are write-only: masked in the form, never pre-filled (a
+# schema default is sent to the browser), blank means "keep current".
+_PASSWORD = selector.TextSelector(
+    selector.TextSelectorConfig(type=selector.TextSelectorType.PASSWORD)
+)
 
 
 def _to_hex(rgb: list[int]) -> str:
@@ -90,18 +94,21 @@ class VoixConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             # (not options) so it survives options-flow edits. The user copies
             # this into their device's ESPHome secrets file under
             # `voix_ws_token` so the firmware can send it in its hello.
+            # API keys are NOT collected here: the voix-backend add-on owns
+            # the OpenAI session and keeps its key in its own options.
             import secrets as _secrets
-            user_input[CONF_WS_TOKEN] = _secrets.token_urlsafe(24)
+            token = (user_input.get(CONF_WS_TOKEN) or "").strip()
+            data = {CONF_WS_TOKEN: token or _secrets.token_urlsafe(24)}
             # Seed built-in modes into options on first install so the user
             # has something to work with immediately.
             options = ensure_builtin_modes({})
             return self.async_create_entry(
-                title="voix", data=user_input, options=options
+                title="voix", data=data, options=options
             )
 
         schema = vol.Schema(
             {
-                vol.Optional(CONF_OPENAI_API_KEY): str,
+                vol.Optional(CONF_WS_TOKEN): _PASSWORD,
             }
         )
         return self.async_show_form(step_id="user", data_schema=schema, errors=errors)
@@ -134,6 +141,14 @@ class VoixOptionsFlow(OptionsFlow):
 
     async def async_step_defaults(self, user_input: dict[str, Any] | None = None) -> FlowResult:
         if user_input is not None:
+            user_input = dict(user_input)
+            # WS token lives in entry.data (never options, never an entity).
+            # Blank = keep the current token.
+            token = (user_input.pop(CONF_WS_TOKEN, "") or "").strip()
+            if token and token != self._entry.data.get(CONF_WS_TOKEN):
+                self.hass.config_entries.async_update_entry(
+                    self._entry, data={**self._entry.data, CONF_WS_TOKEN: token}
+                )
             new_opts = dict(self._entry.options)
             # Don't store empty strings — let resolvers fall through to defaults.
             for k, v in user_input.items():
@@ -152,16 +167,11 @@ class VoixOptionsFlow(OptionsFlow):
         schema = vol.Schema(
             {
                 vol.Optional(
-                    CONF_OPENAI_API_KEY, default=cur(CONF_OPENAI_API_KEY, "")
-                ): str,
-                vol.Optional(
-                    CONF_OPENROUTER_API_KEY,
-                    default=cur(CONF_OPENROUTER_API_KEY, ""),
-                ): str,
-                vol.Optional(
                     CONF_DAEMON_URL,
                     default=cur(CONF_DAEMON_URL, ""),
                 ): str,
+                # No default: the current token must not be sent to the browser.
+                vol.Optional(CONF_WS_TOKEN): _PASSWORD,
                 vol.Optional(
                     CONF_DEFAULT_MODE,
                     default=cur(CONF_DEFAULT_MODE, next(iter(default_mode_choices))),

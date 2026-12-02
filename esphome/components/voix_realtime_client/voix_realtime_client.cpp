@@ -671,7 +671,9 @@ void VoixRealtimeClient::send_text_(const std::string &payload) {
     return;
   }
   if (!esp_websocket_client_is_connected(this->ws_)) {
-    ESP_LOGW(TAG, "send_text: WS not connected, dropping: %s", payload.c_str());
+    // Never log the payload: the hello carries the WS token.
+    ESP_LOGW(TAG, "send_text: WS not connected, dropping %u-byte frame",
+             static_cast<unsigned>(payload.size()));
     return;
   }
   esp_websocket_client_send_text(this->ws_, payload.c_str(),

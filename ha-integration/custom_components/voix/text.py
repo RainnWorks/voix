@@ -18,7 +18,6 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
     CONF_DEFAULT_MODEL,
-    CONF_OPENAI_API_KEY,
     DEFAULT_REALTIME_MODEL,
     DOMAIN,
 )
@@ -33,14 +32,19 @@ async def async_setup_entry(
     async_add_entities: AddEntitiesCallback,
 ) -> None:
     # Gateway-level text entities: writable strings for the global config
-    # values that are too free-form for a select. They read/write to
-    # entry.data (api key) or entry.options (the rest).
+    # values that are too free-form for a select. They read/write
+    # entry.options.
+    #
+    # NEVER add a text entity for a secret (API key, token): a text
+    # entity's value IS its state, and states are visible to every HA
+    # user, the REST/WS API, history, the recorder DB and backups —
+    # `mode = "password"` only masks the default card. See
+    # secrets_hygiene.py.
     #
     # include_entities / include_persons are NOT here — those need a
     # real entity picker UI which only exists in the options flow via
     # selector.EntitySelector. See config_flow.py's prompt_extras step.
     async_add_entities([
-        VoixOpenAIKeyText(entry),
         VoixRealtimeModelText(entry),
     ])
 
@@ -60,29 +64,6 @@ class _GatewayText(TextEntity):
     def __init__(self, entry: ConfigEntry) -> None:
         self._entry = entry
         self._attr_device_info = gateway_device_info(DOMAIN)
-
-
-class VoixOpenAIKeyText(_GatewayText):
-    """The OpenAI API key. Stored in entry.data (sensitive). Mode=password."""
-
-    _attr_mode = "password"
-    _attr_icon = "mdi:key-chain-variant"
-
-    def __init__(self, entry: ConfigEntry) -> None:
-        super().__init__(entry)
-        self._attr_name = "voix OpenAI API key"
-        self.entity_id = "text.voix_openai_api_key"
-        self._attr_unique_id = f"{entry.entry_id}-voix-openai-key"
-
-    @property
-    def native_value(self) -> str:
-        return self._entry.data.get(CONF_OPENAI_API_KEY, "") or ""
-
-    async def async_set_value(self, value: str) -> None:
-        new_data = {**self._entry.data, CONF_OPENAI_API_KEY: value}
-        self.hass.config_entries.async_update_entry(self._entry, data=new_data)
-        self.async_write_ha_state()
-        _LOGGER.info("voix: OpenAI API key updated via entity")
 
 
 class VoixRealtimeModelText(_GatewayText):

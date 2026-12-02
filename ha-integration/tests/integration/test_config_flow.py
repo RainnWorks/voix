@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+import voluptuous as vol
 
 from custom_components.voix.const import (
     CONF_DEFAULT_MODE,
@@ -17,6 +18,7 @@ from custom_components.voix.const import (
     CONF_MODES,
     CONF_OPENAI_API_KEY,
     CONF_PROMPT_EXTRAS,
+    CONF_WS_TOKEN,
     DEFAULT_MODES,
     DOMAIN,
 )
@@ -35,11 +37,16 @@ async def test_user_step_creates_entry_with_builtins_seeded(hass: Any) -> None:
     assert result["type"] == "form"
     assert result["step_id"] == "user"
 
+    # The user step no longer asks for an API key (the add-on owns it).
+    assert CONF_OPENAI_API_KEY not in result["data_schema"].schema
+
     result = await hass.config_entries.flow.async_configure(
         result["flow_id"],
-        user_input={CONF_OPENAI_API_KEY: "sk-test"},
+        user_input={},
     )
     assert result["type"] == "create_entry"
+    assert result["data"][CONF_WS_TOKEN]  # generated when left blank
+    assert CONF_OPENAI_API_KEY not in result["data"]
     entry_options = result["options"]
     assert set(entry_options[CONF_MODES].keys()) == set(DEFAULT_MODES.keys())
     assert entry_options[CONF_DEFAULT_MODE] == "default-realtime"
@@ -52,7 +59,7 @@ async def test_user_step_rejects_duplicate_setup(hass: Any) -> None:
         DOMAIN, context={"source": "user"}
     )
     await hass.config_entries.flow.async_configure(
-        result["flow_id"], user_input={CONF_OPENAI_API_KEY: "k1"}
+        result["flow_id"], user_input={CONF_WS_TOKEN: "t1"}
     )
 
     # Second setup.
@@ -60,7 +67,7 @@ async def test_user_step_rejects_duplicate_setup(hass: Any) -> None:
         DOMAIN, context={"source": "user"}
     )
     result = await hass.config_entries.flow.async_configure(
-        result["flow_id"], user_input={CONF_OPENAI_API_KEY: "k2"}
+        result["flow_id"], user_input={CONF_WS_TOKEN: "t2"}
     )
     assert result["type"] == "abort"
     assert result["reason"] == "already_configured"
@@ -91,39 +98,46 @@ async def test_defaults_form_updates_options(hass: Any, mock_config_entry) -> No
 
     result = await hass.config_entries.options.async_configure(
         result["flow_id"],
-        user_input={
-            CONF_OPENAI_API_KEY: "sk-new",
-            CONF_DEFAULT_MODE: "default-realtime",
-            CONF_DICTATION_HELPER: "input_text.x",
-        },
+        user_input={CONF_DEFAULT_MODE: "default-realtime"},
     )
     assert result["type"] == "create_entry"
-    assert mock_config_entry.options[CONF_OPENAI_API_KEY] == "sk-new"
     assert mock_config_entry.options[CONF_DEFAULT_MODE] == "default-realtime"
 
 
-async def test_defaults_form_strips_empty_strings(hass: Any, mock_config_entry) -> None:
-    """Given empty string values, When submitting defaults, Then the keys are removed from options."""
+async def test_defaults_form_ws_token_is_write_only(hass: Any, mock_config_entry) -> None:
+    """The WS token is never pre-filled, lands in entry.data, and blank keeps it."""
     mock_config_entry.add_to_hass(hass)
-    # Pre-set an api key so we can verify it's wiped by submitting "".
     hass.config_entries.async_update_entry(
-        mock_config_entry,
-        options={**mock_config_entry.options, CONF_OPENAI_API_KEY: "leftover"},
+        mock_config_entry, data={**mock_config_entry.data, CONF_WS_TOKEN: "old-token"}
     )
 
     result = await hass.config_entries.options.async_init(mock_config_entry.entry_id)
     result = await hass.config_entries.options.async_configure(
         result["flow_id"], user_input={"next_step_id": "defaults"}
     )
+    schema = result["data_schema"].schema
+    assert CONF_OPENAI_API_KEY not in schema
+    # No default → the current token is never sent to the browser.
+    token_key = next(k for k in schema if k == CONF_WS_TOKEN)
+    assert token_key.default is vol.UNDEFINED
+
+    # Blank keeps the current token.
     await hass.config_entries.options.async_configure(
-        result["flow_id"],
-        user_input={
-            CONF_OPENAI_API_KEY: "",
-            CONF_DEFAULT_MODE: "default-realtime",
-            CONF_DICTATION_HELPER: "input_text.x",
-        },
+        result["flow_id"], user_input={CONF_WS_TOKEN: "", CONF_DEFAULT_MODE: "default-realtime"}
     )
-    assert CONF_OPENAI_API_KEY not in mock_config_entry.options
+    assert mock_config_entry.data[CONF_WS_TOKEN] == "old-token"
+    assert CONF_WS_TOKEN not in mock_config_entry.options
+
+    # A new value replaces it, in data only.
+    result = await hass.config_entries.options.async_init(mock_config_entry.entry_id)
+    result = await hass.config_entries.options.async_configure(
+        result["flow_id"], user_input={"next_step_id": "defaults"}
+    )
+    await hass.config_entries.options.async_configure(
+        result["flow_id"], user_input={CONF_WS_TOKEN: "new-token", CONF_DEFAULT_MODE: "default-realtime"}
+    )
+    assert mock_config_entry.data[CONF_WS_TOKEN] == "new-token"
+    assert CONF_WS_TOKEN not in mock_config_entry.options
 
 
 # ─── Options flow: modes CRUD ────────────────────────────────────────────────

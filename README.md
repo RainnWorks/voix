@@ -17,7 +17,7 @@
 Voix has three parts: a daemon that runs each voice session, a Home Assistant integration that tells your Voice PE where the daemon is, and firmware for the Voice PE. You need an OpenAI API key, [Bun](https://bun.sh) 1.3 and [ESPHome](https://esphome.io) 2026.5 or later.
 
 1. **Install the integration.** Copy `ha-integration/custom_components/voix` to `/config/custom_components/voix` on your Home Assistant, then restart Home Assistant. Go to **Settings → Devices & services → Add integration** and choose **voix**.
-2. **Copy the token.** The integration makes a shared token and shows it as `sensor.voix_ws_token`, on the **voix gateway** device. The daemon and the Voice PE must both use it.
+2. **Make a token.** Generate a shared token (for example `openssl rand -base64 24`). The daemon, the integration and the Voice PE must all use it. It is a secret: voix never shows it as an entity or writes it to the log.
 3. **Start the daemon** on a computer on the same network:
 
    ```sh
@@ -29,7 +29,7 @@ Voix has three parts: a daemon that runs each voice session, a Home Assistant in
    ```
 
    In `.env`, set `OPENAI_API_KEY`, and set `VOIX_WS_TOKEN` to the token from step 2. For Home Assistant tools, add `HA_URL` (for example `http://homeassistant.local:8123`) and `HA_TOKEN` (a long-lived access token), and turn on Home Assistant's **Model Context Protocol Server** integration. Then run `bun run start`. The daemon listens on port 8765.
-4. **Point the integration at the daemon.** Open the voix integration, click **Configure**, choose **Defaults**, and set the daemon URL to `ws://<daemon-host>:8765/ws`.
+4. **Point the integration at the daemon.** Open the voix integration, click **Configure**, choose **Defaults**, set the daemon URL to `ws://<daemon-host>:8765/ws`, and paste the token from step 2 into **WS token**. The field is write-only: leave it blank later to keep the current token. The OpenAI key goes only in the daemon (`.env` or the add-on's Configuration tab), never in the integration.
 5. **Flash the Voice PE.** Copy `esphome/home-assistant-voice-095e4e.yaml`, change `esphome: name:` to your device's name, and put your Wi-Fi details and API encryption key in `esphome/secrets.yaml`. Then:
 
    ```sh

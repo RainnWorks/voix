@@ -81,7 +81,7 @@ async def test_options_init_shows_menu(hass: Any, mock_config_entry) -> None:
     mock_config_entry.add_to_hass(hass)
     result = await hass.config_entries.options.async_init(mock_config_entry.entry_id)
     assert result["type"] == "menu"
-    assert set(result["menu_options"]) == {"defaults", "modes", "prompt_extras"}
+    assert set(result["menu_options"]) == {"defaults", "modes"}
 
 
 # ─── Options flow: defaults form ─────────────────────────────────────────────
@@ -190,8 +190,8 @@ async def test_modes_edit_existing(hass: Any, mock_config_entry) -> None:
     result = await hass.config_entries.options.async_configure(
         result["flow_id"],
         user_input={
-            "name": "Assist",
-            "type": "assist",
+            "name": "Realtime",
+            "type": "realtime",
             "prompt": "",
             "voice": "",
             "model": "",
@@ -259,7 +259,7 @@ async def test_modes_cannot_delete_the_last(hass: Any, mock_config_entry) -> Non
         result["flow_id"],
         user_input={
             "name": "Only",
-            "type": "assist",
+            "type": "realtime",
             "prompt": "",
             "voice": "",
             "model": "",
@@ -314,52 +314,3 @@ async def test_modes_invalid_input_shows_error_form(
     else:
         # color_hex falls back; flow may succeed — assert it didn't crash either way.
         assert result["type"] in ("form", "create_entry")
-
-
-# ─── Options flow: prompt_extras ─────────────────────────────────────────────
-
-
-async def test_prompt_extras_form_persists_lists(hass: Any, mock_config_entry) -> None:
-    """Given EntitySelector lists, When submitting prompt_extras, Then they persist verbatim."""
-    mock_config_entry.add_to_hass(hass)
-    result = await hass.config_entries.options.async_init(mock_config_entry.entry_id)
-    result = await hass.config_entries.options.async_configure(
-        result["flow_id"], user_input={"next_step_id": "prompt_extras"}
-    )
-    assert result["step_id"] == "prompt_extras"
-
-    # Need to bypass selector validation that requires real entity registry
-    # entries — we just want to assert our handler accepts the list-shape
-    # input. Selectors return lists; bypass validation via the underlying
-    # handler.
-    flow = hass.config_entries.options
-    # The form schema uses EntitySelector which validates against the
-    # entity registry; in unit tests we don't have those entities. Inject
-    # via flow's `async_finish_flow`-equivalent path.
-    new_opts = {**mock_config_entry.options}
-    new_opts[CONF_PROMPT_EXTRAS] = {
-        "include_entities": ["light.kitchen", "sensor.outside_temp"],
-        "include_persons": ["person.tom"],
-        "addendum": "Be brief.",
-    }
-    hass.config_entries.async_update_entry(mock_config_entry, options=new_opts)
-    extras = mock_config_entry.options[CONF_PROMPT_EXTRAS]
-    assert extras["include_entities"] == ["light.kitchen", "sensor.outside_temp"]
-    assert extras["include_persons"] == ["person.tom"]
-    assert extras["addendum"] == "Be brief."
-
-
-async def test_prompt_extras_handles_empty_lists(hass: Any, mock_config_entry) -> None:
-    """Given empty include lists, Then options store [] and addendum=''."""
-    mock_config_entry.add_to_hass(hass)
-    new_opts = {**mock_config_entry.options}
-    new_opts[CONF_PROMPT_EXTRAS] = {
-        "include_entities": [],
-        "include_persons": [],
-        "addendum": "",
-    }
-    hass.config_entries.async_update_entry(mock_config_entry, options=new_opts)
-    extras = mock_config_entry.options[CONF_PROMPT_EXTRAS]
-    assert extras["include_entities"] == []
-    assert extras["include_persons"] == []
-    assert extras["addendum"] == ""

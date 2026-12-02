@@ -316,7 +316,7 @@ async def _push_pipeline_to_device(
     """
     target = f"select.{device_slug(device_id)}_{slot}"
     state = hass.states.get(target)
-    if state is None:
+    if state is None or state.state == "unavailable":
         return
     options = (state.attributes or {}).get("options") or []
     if pipeline not in options:
@@ -346,8 +346,10 @@ async def _push_wake_word_to_device(
     target = f"select.{device_slug(device_id)}_{slot}"
     # Sanity: the device must actually have this option available.
     state = hass.states.get(target)
-    if state is None:
-        _LOGGER.debug("voix: %s not present yet; skipping push", target)
+    if state is None or state.state == "unavailable":
+        # Offline device: an ESPHome select rejects the call and HA logs
+        # an ERROR. The push re-runs when the device comes back online.
+        _LOGGER.debug("voix: %s not available yet; skipping push", target)
         return
     options = (state.attributes or {}).get("options") or []
     if wake_word not in options:

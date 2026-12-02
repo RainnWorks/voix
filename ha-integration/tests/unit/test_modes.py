@@ -209,9 +209,9 @@ def test_validate_rejects_bad_input(patch, expected_fragment):
     assert expected_fragment in err
 
 
-@pytest.mark.parametrize("mtype", [MODE_TYPE_ASSIST, MODE_TYPE_DICTATION, MODE_TYPE_REALTIME])
+@pytest.mark.parametrize("mtype", [MODE_TYPE_DICTATION, MODE_TYPE_REALTIME])
 def test_validate_accepts_all_mode_types(mtype):
-    """Given each of the 3 supported types, When validate_mode_def, Then it accepts."""
+    """Given each supported type, When validate_mode_def, Then it accepts."""
     mode = _good_mode()
     mode["type"] = mtype
     ok, err = validate_mode_def(mode)

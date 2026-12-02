@@ -19,7 +19,7 @@ deleted yet. The live path just stops depending on them.
 | voix config entry (`entry.data` / `entry.options`) | OpenAI and OpenRouter keys | Stripped on upgrade. Nothing in the integration used them: the add-on owns the OpenAI session |
 | Options form pre-filled with the current key | OpenAI key | Field removed. WS token is now a masked, write-only field |
 | HA log at first setup | WS token | Message no longer includes it |
-| `call_service` event for `esphome.<dev>_voix_set_server` (stored by the recorder) | WS token | Token now goes through the ESPHome API client, with no event. Falls back to the service call with a warning if ESPHome internals change |
+| `call_service` event for `esphome.<dev>_voix_set_server` (stored by the recorder), and the HA Core ERROR line logged when that call fails on an offline device | WS token | Token goes only through the ESPHome API client, with no event and no log. 0.2.0 and 0.2.1 still fell back to the service call (always, while the device was offline). 0.2.2 removes the fallback: an offline device is pushed when it reconnects (its ESPHome entity becomes available, or its ESPHome entry reloads) |
 | Daemon `GET /api/auth/ws-token` on port 8765, which is open to the LAN | WS token | Served only to HA ingress (172.30.32.2) and loopback |
 | Firmware `send_text: WS not connected, dropping: <payload>` | WS token, inside the hello | Logs the size only (takes effect on the next flash) |
 
@@ -174,12 +174,16 @@ becomes a tool.
   `/api/voices`, …) are also open to anyone on the LAN on port 8765.
   They hold household audio and transcripts. Restrict everything except
   `/ws` and `/healthz` to ingress and loopback, or shelve those routes.
-- The adoption code raises two debug persistent notifications and two
-  ERROR log lines on every HA start. They hold no secrets, but they are
-  noise.
+- (Done in 0.2.2.) The adoption code raised two debug persistent
+  notifications and two ERROR log lines on every HA start. Also fixed in
+  0.2.2: unique-ID collisions from a device recorded under both its
+  ESPHome name and its service-name slug, and orphaned `text.voix_*`
+  registry entries (both cleaned up on upgrade).
 - HA's Wyoming whisper, piper and openWakeWord entries are dead
   (`setup_retry`). That only matters for the stock "Okay Nabu" Assist
   pipeline.
-- 17 HA integration tests were already failing (or hanging) on `main`:
-  stale `voix_mode_*` entity ids and the removed `assist` mode type.
-  `tests/unit/test_prompt_assembly.py` imports the deleted `ws_view`.
+- (Done in 0.2.2.) 17 HA integration tests were already failing on
+  `main`: stale `voix_mode_*` entity ids, the removed `assist` mode type,
+  and `tests/unit/test_prompt_assembly.py` importing the deleted
+  `ws_view` (deleted). They pass now and run in CI (`HA integration
+  tests` job).

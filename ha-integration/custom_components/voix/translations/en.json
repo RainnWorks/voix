@@ -20,7 +20,7 @@
         "description": "Edit defaults and modes. Per-device settings (which mode is currently active, wake words) live as entities on each Voice PE device.",
         "menu_options": {
           "defaults": "Defaults (daemon URL, WS token, default mode, idle timeout)",
-          "modes": "Modes (each one has its own prompt, voice, STT provider, color, and context)"
+          "modes": "Modes (each one has its own prompt, voice, color, and context)"
         }
       },
       "defaults": {
@@ -49,8 +49,6 @@
           "prompt": "System prompt (the model's instructions; realtime only)",
           "voice": "Realtime voice (leave blank to use the default)",
           "model": "Realtime model (leave blank to use the default)",
-          "stt_provider": "Dictation: STT provider",
-          "stt_model": "Dictation: STT model (provider-specific)",
           "include_entities": "Always-include entities (model sees their state in every prompt)",
           "include_persons": "Always-include people (pretty-rendered: 'Tom is home')",
           "addendum": "Addendum (freeform text appended to the system prompt)",
